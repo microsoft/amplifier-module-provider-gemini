@@ -2640,7 +2640,7 @@ class GeminiProvider:
                 raise LLMTimeoutError(
                     f"Request timed out after {self.timeout}s",
                     provider="gemini",
-                    retryable=not image_request,
+                    retryable=True,
                 ) from e
             except RateLimitError as e:
                 # Fail-fast: if retry_after exceeds max_delay, mark non-retryable
@@ -2820,7 +2820,7 @@ class GeminiProvider:
                 raise error_class(
                     error_msg,
                     provider="gemini",
-                    retryable=not image_request,
+                    retryable=True,
                 ) from e
 
         async def _do_complete():

@@ -3,16 +3,26 @@
 from contextlib import contextmanager
 from contextvars import ContextVar
 import ssl
+from weakref import WeakSet
 
 import httpx
 from amplifier_core.llm_errors import LLMTimeoutError, NetworkError
 
-try:
-    import aiohttp  # The Google SDK can select this optional async transport.
-except ImportError:
-    aiohttp = None
-
 _response_state = ContextVar("gemini_response_state", default=None)
+_installed = WeakSet()
+_CLIENT_TYPES = (httpx.AsyncClient,)
+try:
+    from google.genai._api_client import AsyncHttpxClient
+
+    _CLIENT_TYPES += (AsyncHttpxClient,)
+except (ImportError, AttributeError):
+    pass
+
+
+def _client_module(client):
+    if type(client) not in _CLIENT_TYPES:
+        return None
+    return httpx
 
 
 async def _received_headers(response):
@@ -22,44 +32,41 @@ async def _received_headers(response):
 
 
 def watch_response(client):
-    api = getattr(client, "_api_client", None)
-    # Google may keep an unused HTTPX client while dispatching with aiohttp.
-    uses_aiohttp = getattr(api, "_use_aiohttp", None)
-    if not callable(uses_aiohttp):
-        return
-    if uses_aiohttp():
-        state = _response_state.get()
-        options = getattr(api, "_http_options", None)
-        if state is not None and options is not None and options.aiohttp_client is None:
-            # This proves the SDK selected its own aiohttp connection path,
-            # NOT that response reads are observable. Only connector-specific
-            # failures may use this fact; caller-supplied sessions are unknown.
-            state["aiohttp_selected"] = True
-        return
-    http_client = getattr(api, "_async_httpx_client", None)
-    if isinstance(http_client, httpx.AsyncClient):
+    try:
+        api = client._api_client
+        # Choice B: no aiohttp promotion, including after redirects.
+        if api._use_aiohttp():
+            return
+        http_client = api._async_httpx_client
+        if _client_module(http_client) is None:
+            return
         hooks = http_client.event_hooks.setdefault("response", [])
-        hooks[:] = [_received_headers, *(h for h in hooks if h is not _received_headers)]
+        if http_client not in _installed:
+            _installed.add(http_client)
+            hooks.insert(0, _received_headers)
         state = _response_state.get()
         if state is not None:
             state["client"] = http_client
+    except Exception:
+        return
 
 
 def observation_confirmed():
-    state = _response_state.get()
-    client = state.get("client") if state is not None else None
-    if not isinstance(client, httpx.AsyncClient):
-        return False
-    hooks = client.event_hooks.get("response", [])
-    if not hooks or hooks[0] is not _received_headers:
-        return False
-    for method in ("send", "_send_handling_auth", "_send_handling_redirects", "_send_single_request"):
-        if getattr(getattr(client, method, None), "__func__", None) is not getattr(httpx.AsyncClient, method):
+    try:
+        state = _response_state.get()
+        client = state.get("client") if state is not None else None
+        module = _client_module(client)
+        if module is None or client not in _installed:
             return False
-    transports = [client._transport, *client._mounts.values()]
-    return all(t is None or (
-        type(t) is httpx.AsyncHTTPTransport and not getattr(t._pool, "_http2", True)
-    ) for t in transports)
+        hooks = client.event_hooks.get("response", [])
+        if not hooks or hooks[0] is not _received_headers:
+            return False
+        transports = [client._transport, *client._mounts.values()]
+        return all(t is None or (
+            type(t) is module.AsyncHTTPTransport and not t._pool._http2
+        ) for t in transports)
+    except Exception:
+        return False
 
 
 def certificate_failure(error):
@@ -79,7 +86,7 @@ def certificate_failure(error):
 @contextmanager
 def observe_response():
     # Keep the observation per attempt, including nested wait_for tasks.
-    token = _response_state.set({"received": False, "client": None, "aiohttp_selected": False})
+    token = _response_state.set({"received": False, "client": None})
     try:
         yield
     finally:
@@ -98,15 +105,6 @@ def transport_error_class(error):
         if isinstance(error, httpx.TimeoutException):
             return LLMTimeoutError
         if isinstance(error, (httpx.NetworkError, httpx.RemoteProtocolError)):
-            return NetworkError
-    state = _response_state.get()
-    if aiohttp is not None and state is not None and state.get("aiohttp_selected"):
-        # No aiohttp response observer: only exceptions specific to connection
-        # establishment prove that no response arrived. Read/disconnect/general
-        # ServerTimeoutError are unknown and keep their old class.
-        if isinstance(error, aiohttp.ConnectionTimeoutError):
-            return LLMTimeoutError
-        if isinstance(error, aiohttp.ClientConnectorError) and not isinstance(error, aiohttp.ClientProxyConnectionError):
             return NetworkError
     # In particular, UnsupportedProtocol and InvalidURL stay on the old path.
     return None

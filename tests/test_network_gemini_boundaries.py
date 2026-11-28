@@ -73,8 +73,8 @@ async def test_aiohttp_socket_timeout_is_not_reclassified_by_transport_helper(st
         try:
             with network.observe_response():
                 network.watch_response(p.client)
-                assert network.transport_error_class(connector_error()) is errors.NetworkError
-                assert network.transport_error_class(aiohttp.ConnectionTimeoutError("connect only")) is errors.LLMTimeoutError
+                assert network.transport_error_class(connector_error()) is None
+                assert network.transport_error_class(aiohttp.ConnectionTimeoutError("connect only")) is None
             method = "generate_content_stream" if streaming else "generate_content"
             setattr(p.client.aio.models, method, AsyncMock(side_effect=aiohttp.SocketTimeoutError("body read")))
             with pytest.raises(errors.LLMTimeoutError):
@@ -105,9 +105,8 @@ async def test_hidden_aiohttp_client_keeps_old_class(streaming):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("with_hooks", [False, True])
 async def test_chunk_guard_without_httpx_observer(with_hooks):
-    # Aiohttp has no HTTPX response hook. A received chunk is independently
-    # sufficient to prohibit promotion, even if a later operation reports a
-    # typed connector failure. This fails if ONLY chunk_received is removed.
+    # Choice B leaves all aiohttp failures on their old path, with or without
+    # a received chunk. No HTTPX observer is claimed on this path.
     async with endpoint("refused") as url:
         p = GeminiProvider(api_key="not-a-real-key", config={"use_streaming": True, "max_retries": 0})
         p._client = genai.Client(api_key="not-a-real-key", vertexai=False, http_options=types.HttpOptions(base_url=url))
@@ -130,7 +129,7 @@ async def test_chunk_guard_without_httpx_observer(with_hooks):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("streaming", [False, True])
 @pytest.mark.parametrize("case", ["dns", "sdk_timeout"])
-async def test_image_request_keeps_nonretryable_base_error(streaming, case):
+async def test_image_request_keeps_main_path_retryability(streaming, case):
     image = ChatRequest(messages=[Message(role="user", content=[ImageBlock(source={
         "type": "base64", "media_type": "image/png", "data": "bG9jYWwtcHJpdmF0ZS1pbWFnZQ==",
     })])])
@@ -140,6 +139,6 @@ async def test_image_request_keeps_nonretryable_base_error(streaming, case):
         with pytest.raises(errors.LLMError) as caught:
             await p._complete_chat_request(image, validate_media=lambda stage: None)
         assert type(caught.value) is errors.LLMError
-        assert caught.value.retryable is False
+        assert caught.value.retryable is (not streaming)
         assert caught.value.__cause__ is None
         assert "bG9jYWw" not in str(caught.value)

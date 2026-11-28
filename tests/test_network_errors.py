@@ -249,8 +249,8 @@ async def test_optional_aiohttp_local_failures(case, streaming):
         try:
             with pytest.raises(Exception) as caught:
                 await p.complete(request())
-            expected = errors.NetworkError if case == "refused" else (
-                errors.LLMTimeoutError if case == "module_timeout" else
+            expected = errors.LLMTimeoutError if case == "module_timeout" else (
+                aiohttp.ClientConnectorError if case == "refused" and streaming else
                 aiohttp.ServerDisconnectedError if streaming else errors.LLMError
             )
             assert type(caught.value) is expected
