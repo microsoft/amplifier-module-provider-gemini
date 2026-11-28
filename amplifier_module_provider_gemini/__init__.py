@@ -2803,7 +2803,10 @@ class GeminiProvider:
                     if details is not None
                     else (str(e) or f"{type(e).__name__}: (no message)")
                 )
-                raise LLMError(
+                from ._network_errors import transport_error_class
+
+                error_class = transport_error_class(e) or LLMError
+                raise error_class(
                     error_msg,
                     provider="gemini",
                     retryable=True,
@@ -2906,6 +2909,7 @@ class GeminiProvider:
             current_block_type: str | None = None
             seq: dict[int, int] = {}          # block_index -> next sequence number
             partial_emitted = False
+            chunk_received = False
             hooks_available = bool(
                 self.coordinator and hasattr(self.coordinator, "hooks")
             )
@@ -3001,6 +3005,7 @@ class GeminiProvider:
                             retryable=True,
                         ) from _te
 
+                    chunk_received = True
                     # Capture usage (present only on the final chunk)
                     _um = getattr(chunk, "usage_metadata", None)
                     if _um:
@@ -3116,6 +3121,16 @@ class GeminiProvider:
             except LLMError:
                 raise
             except Exception as _exc:
+                from ._network_errors import transport_error_class
+
+                # The SDK defers the HTTP send until the first anext(). Once
+                # any chunk arrived, preserve the prior exception unchanged,
+                # even without hooks or displayable text (e.g. a heartbeat).
+                error_class = transport_error_class(_exc)
+                if not chunk_received and error_class is not None:
+                    raise error_class(
+                        error_text(_exc), provider="gemini", retryable=True,
+                    ) from _exc
                 if partial_emitted and hooks_available:
                     await self.coordinator.hooks.emit(
                         "llm:stream_aborted",
