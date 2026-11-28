@@ -64,18 +64,40 @@ async def test_aiohttp_socket_timeout_is_not_reclassified_by_transport_helper(st
     with network.observe_response():
         assert network.transport_error_class(aiohttp.SocketTimeoutError("body read")) is None
         assert network.transport_error_class(aiohttp.ServerTimeoutError("unknown phase")) is None
-        assert network.transport_error_class(connector_error()) is errors.NetworkError
-        assert network.transport_error_class(aiohttp.ConnectionTimeoutError("connect only")) is errors.LLMTimeoutError
+        assert network.transport_error_class(connector_error()) is None  # Unknown client.
     async with endpoint("no_answer") as url:
         p = GeminiProvider(api_key="not-a-real-key", config={"max_retries": 0, "use_streaming": streaming})
         p._client = genai.Client(api_key="not-a-real-key", vertexai=False, http_options=types.HttpOptions(
             base_url=url, retry_options=types.HttpRetryOptions(attempts=1),
         ))
         try:
+            with network.observe_response():
+                network.watch_response(p.client)
+                assert network.transport_error_class(connector_error()) is errors.NetworkError
+                assert network.transport_error_class(aiohttp.ConnectionTimeoutError("connect only")) is errors.LLMTimeoutError
             method = "generate_content_stream" if streaming else "generate_content"
             setattr(p.client.aio.models, method, AsyncMock(side_effect=aiohttp.SocketTimeoutError("body read")))
             with pytest.raises(errors.LLMTimeoutError):
                 await p.complete(request())
+        finally:
+            await p.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [False, True])
+async def test_hidden_aiohttp_client_keeps_old_class(streaming):
+    from .test_network_boundary import HiddenClient
+
+    async with endpoint("refused") as url:
+        p = GeminiProvider(api_key="not-a-real-key", config={"use_streaming": streaming, "max_retries": 0})
+        p._client = genai.Client(api_key="not-a-real-key", vertexai=False, http_options=types.HttpOptions(
+            base_url=url, retry_options=types.HttpRetryOptions(attempts=1),
+        ))
+        p._client = HiddenClient(p.client)
+        try:
+            with pytest.raises(Exception) as caught:
+                await p.complete(request())
+            assert type(caught.value) is (aiohttp.ClientConnectorError if streaming else errors.LLMError)
         finally:
             await p.close()
 

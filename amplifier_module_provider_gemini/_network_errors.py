@@ -25,7 +25,16 @@ def watch_response(client):
     api = getattr(client, "_api_client", None)
     # Google may keep an unused HTTPX client while dispatching with aiohttp.
     uses_aiohttp = getattr(api, "_use_aiohttp", None)
-    if not callable(uses_aiohttp) or uses_aiohttp():
+    if not callable(uses_aiohttp):
+        return
+    if uses_aiohttp():
+        state = _response_state.get()
+        options = getattr(api, "_http_options", None)
+        if state is not None and options is not None and options.aiohttp_client is None:
+            # This proves the SDK selected its own aiohttp connection path,
+            # NOT that response reads are observable. Only connector-specific
+            # failures may use this fact; caller-supplied sessions are unknown.
+            state["aiohttp_selected"] = True
         return
     http_client = getattr(api, "_async_httpx_client", None)
     if isinstance(http_client, httpx.AsyncClient):
@@ -70,7 +79,7 @@ def certificate_failure(error):
 @contextmanager
 def observe_response():
     # Keep the observation per attempt, including nested wait_for tasks.
-    token = _response_state.set({"received": False, "client": None})
+    token = _response_state.set({"received": False, "client": None, "aiohttp_selected": False})
     try:
         yield
     finally:
@@ -90,7 +99,8 @@ def transport_error_class(error):
             return LLMTimeoutError
         if isinstance(error, (httpx.NetworkError, httpx.RemoteProtocolError)):
             return NetworkError
-    if aiohttp is not None:
+    state = _response_state.get()
+    if aiohttp is not None and state is not None and state.get("aiohttp_selected"):
         # No aiohttp response observer: only exceptions specific to connection
         # establishment prove that no response arrived. Read/disconnect/general
         # ServerTimeoutError are unknown and keep their old class.
