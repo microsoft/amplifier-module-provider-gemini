@@ -117,7 +117,7 @@ async def failing_provider(case, streaming=False, **config):
     if case in {"refused", "closed", "module_timeout", "sdk_no_answer"}:
         mode = "no_answer" if case in {"module_timeout", "sdk_no_answer"} else case
         async with endpoint(mode) as url:
-            async with provider(url, streaming, timeout=0.1 if case == "module_timeout" else 2,
+            async with provider(url, streaming, timeout=0.1 if case == "module_timeout" else 30,
                                 sdk_timeout=100 if case == "sdk_no_answer" else None, **config) as p:
                 yield p
         return
@@ -218,7 +218,7 @@ async def test_optional_aiohttp_local_failures(case, streaming):
     async with endpoint(mode) as url:
         p = GeminiProvider(api_key="not-a-real-key", config={
             "use_streaming": streaming, "max_retries": 0,
-            "max_concurrent_requests": 0, "timeout": 0.1 if case == "module_timeout" else 2,
+            "max_concurrent_requests": 0, "timeout": 0.1 if case == "module_timeout" else 30,
         })
         p._client = genai.Client(api_key="not-a-real-key", vertexai=False, http_options=types.HttpOptions(
             base_url=url, timeout=None, retry_options=types.HttpRetryOptions(attempts=1),
