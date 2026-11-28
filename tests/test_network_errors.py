@@ -163,9 +163,12 @@ async def test_failure_matrix(case, expected, streaming):
         events = [data for name, data in hooks.events if name == "llm:response"]
         assert len(events) == 1
         assert set(events[0]) == {"provider", "model", "status", "duration_ms", "error"}
-        assert events[0]["error"] == str(error)
+        assert events[0]["error"] == (str(error) or f"{type(error.__cause__).__name__}: (no message)")
         if case in {"refused", "closed", "dns", "tls", "sdk_timeout", "sdk_no_answer"}:
-            assert str(error) == (str(error.__cause__) or f"{type(error.__cause__).__name__}: (no message)")
+            expected_message = str(error.__cause__)
+            if not streaming and not expected_message:
+                expected_message = f"{type(error.__cause__).__name__}: (no message)"
+            assert str(error) == expected_message
 
 
 @pytest.mark.asyncio

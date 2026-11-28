@@ -42,6 +42,7 @@ from amplifier_core.llm_errors import ContextLengthError
 from amplifier_core.llm_errors import InvalidRequestError
 from amplifier_core.llm_errors import LLMError
 from amplifier_core.llm_errors import LLMTimeoutError
+from amplifier_core.llm_errors import NetworkError
 from amplifier_core.llm_errors import NotFoundError
 from amplifier_core.llm_errors import ProviderUnavailableError
 from amplifier_core.llm_errors import RateLimitError
@@ -2557,6 +2558,13 @@ class GeminiProvider:
             # bytes/URLs). Do not parse, truncate, or publish that echo.
             if image_request:
                 return IMAGE_ERROR
+            if (
+                not str(exc) and isinstance(exc, (NetworkError, LLMTimeoutError))
+                and exc.__cause__ is not None
+            ):
+                # A newly typed transport error retains even an empty SDK
+                # message. Keep the pre-existing event's diagnostic fallback.
+                return f"{type(exc.__cause__).__name__}: (no message)"
             return str(exc) or f"{type(exc).__name__}: (no message)"
 
         try:
@@ -3138,7 +3146,8 @@ class GeminiProvider:
                 error_class = transport_error_class(_exc)
                 if not chunk_received and not response_received() and error_class is not None:
                     raise error_class(
-                        error_text(_exc), provider="gemini", retryable=True,
+                        IMAGE_ERROR if image_request else str(_exc),
+                        provider="gemini", retryable=True,
                     ) from _exc
                 if partial_emitted and hooks_available:
                     await self.coordinator.hooks.emit(
