@@ -227,3 +227,50 @@ async def test_optional_aiohttp_local_failures(case, streaming):
             assert caught.value.retryable is True
         finally:
             await p.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize("transport_error", [httpx.ReadError, httpx.ReadTimeout])
+async def test_failure_reading_response_body_is_not_promoted(streaming, transport_error):
+    original = transport_error("response body lost")
+
+    class Body(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            if not streaming:
+                yield b'{"candidates":['
+            raise original
+
+    def send(req):
+        return httpx.Response(200, stream=Body(), request=req)
+
+    async with provider("http://127.0.0.1:9", streaming, transport=httpx.MockTransport(send)) as p:
+        with pytest.raises(Exception) as caught:
+            await p.complete(request())
+        assert type(caught.value) is (transport_error if streaming else errors.LLMError)
+        if streaming:
+            assert caught.value is original
+
+
+@pytest.mark.asyncio
+async def test_response_observation_is_task_and_attempt_local():
+    from amplifier_module_provider_gemini._network_errors import (
+        _received_headers, observe_response, response_received,
+    )
+    ready, done = asyncio.Event(), asyncio.Event()
+
+    async def received():
+        with observe_response():
+            await asyncio.create_task(_received_headers(None))
+            ready.set()
+            await done.wait()
+            assert response_received()
+        assert not response_received()
+
+    async def not_received():
+        await ready.wait()
+        with observe_response():
+            assert not response_received()
+            done.set()
+
+    await asyncio.gather(received(), not_received())

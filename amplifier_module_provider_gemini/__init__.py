@@ -2607,15 +2607,18 @@ class GeminiProvider:
         # sees LLMError (and checks retryable) rather than raw SDK exceptions.
 
         def transport_client():
+            from ._network_errors import watch_response
+
             validate_media("transport")
             client = self.client
+            watch_response(client)
             if native_images and not self._chat_image_route():
                 raise InvalidRequestError(
                     "Gemini image transport route changed", provider=self.name
                 )
             return client
 
-        async def _do_complete():
+        async def _sdk_complete():
             """Single API call attempt with SDK → kernel error translation."""
             try:
                 # Call Gemini API (use .aio for async)
@@ -2803,14 +2806,20 @@ class GeminiProvider:
                     if details is not None
                     else (str(e) or f"{type(e).__name__}: (no message)")
                 )
-                from ._network_errors import transport_error_class
+                from ._network_errors import transport_error_class, response_received
 
-                error_class = transport_error_class(e) or LLMError
+                error_class = (None if response_received() else transport_error_class(e)) or LLMError
                 raise error_class(
                     error_msg,
                     provider="gemini",
                     retryable=True,
                 ) from e
+
+        async def _do_complete():
+            from ._network_errors import observe_response
+
+            with observe_response():
+                return await _sdk_complete()
 
         async def _on_retry(attempt: int, delay: float, error: LLMError):
             """Callback invoked before each retry sleep."""
@@ -2890,7 +2899,7 @@ class GeminiProvider:
         if isinstance(_meta, dict) and _meta.get("stream") is False:
             _use_streaming = False
 
-        async def _do_complete_streaming():
+        async def _sdk_complete_streaming():
             """Streaming API call with contract-compliant event emission.
 
             Iterates generate_content_stream chunks, synthesises block
@@ -3121,13 +3130,13 @@ class GeminiProvider:
             except LLMError:
                 raise
             except Exception as _exc:
-                from ._network_errors import transport_error_class
+                from ._network_errors import transport_error_class, response_received
 
                 # The SDK defers the HTTP send until the first anext(). Once
                 # any chunk arrived, preserve the prior exception unchanged,
                 # even without hooks or displayable text (e.g. a heartbeat).
                 error_class = transport_error_class(_exc)
-                if not chunk_received and error_class is not None:
+                if not chunk_received and not response_received() and error_class is not None:
                     raise error_class(
                         error_text(_exc), provider="gemini", retryable=True,
                     ) from _exc
@@ -3143,6 +3152,12 @@ class GeminiProvider:
                         },
                     )
                 raise
+
+        async def _do_complete_streaming():
+            from ._network_errors import observe_response
+
+            with observe_response():
+                return await _sdk_complete_streaming()
 
         async def _do_complete_streaming_guarded():
             """Semaphore-gated streaming wrapper.
