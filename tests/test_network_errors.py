@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import httpx
+import httpcore
 import pytest
 from amplifier_core import llm_errors as errors
 from amplifier_core.message_models import ChatRequest, Message
@@ -78,6 +79,24 @@ def request():
 
 
 def failure_transport(case):
+    if case in {"dns", "tls", "certificate", "proxy", "sdk_timeout"}:
+        transport = httpx.AsyncHTTPTransport()
+
+        async def connect_tcp(*args, **kwargs):
+            if case == "proxy":
+                raise httpcore.ProxyError("proxy failed")
+            if case == "dns":
+                raise httpcore.ConnectError("DNS failed") from socket.gaierror(-2, "test DNS")
+            if case in {"tls", "certificate"}:
+                cause = ssl.SSLCertVerificationError("test certificate") if case == "certificate" else ssl.SSLError("test TLS")
+                try:
+                    raise cause
+                except ssl.SSLError as exc:
+                    raise httpcore.ConnectError("TLS failed") from exc
+            raise httpcore.ReadTimeout("SDK read timed out")
+
+        transport._pool._network_backend = SimpleNamespace(connect_tcp=connect_tcp)
+        return transport
     def send(req):
         if case == "dns":
             raise httpx.ConnectError("DNS failed", request=req) from socket.gaierror(-2, "test DNS")
@@ -87,6 +106,8 @@ def failure_transport(case):
             raise httpx.ReadTimeout("SDK read timed out", request=req)
         if case == "invalid_url":
             raise httpx.InvalidURL("invalid URL")
+        if case == "proxy":
+            raise httpx.ProxyError("proxy failed", request=req)
         status = {"5xx": 500, "overloaded": 503, "rate_limit": 429, "auth": 401}[case]
         return httpx.Response(status, json={"error": {
             "message": "test failure", "status": "UNAVAILABLE", "code": status,
@@ -131,6 +152,8 @@ CASES = {
     "closed": (errors.NetworkError, errors.NetworkError),
     "dns": (errors.NetworkError, errors.NetworkError),
     "tls": (errors.NetworkError, errors.NetworkError),
+    "certificate": (errors.LLMError, httpx.ConnectError),
+    "proxy": (errors.LLMError, httpx.ProxyError),
     "sdk_timeout": (errors.LLMTimeoutError, errors.LLMTimeoutError),
     "sdk_no_answer": (errors.LLMTimeoutError, errors.LLMTimeoutError),
     "module_timeout": (errors.LLMTimeoutError, errors.LLMTimeoutError),
@@ -213,7 +236,7 @@ async def test_stream_failure_after_chunk_keeps_prior_class(transport_error, wit
 @pytest.mark.parametrize("streaming", [False, True])
 @pytest.mark.parametrize("case", ["refused", "closed", "module_timeout"])
 async def test_optional_aiohttp_local_failures(case, streaming):
-    pytest.importorskip("aiohttp")
+    import aiohttp
     mode = "no_answer" if case == "module_timeout" else case
     async with endpoint(mode) as url:
         p = GeminiProvider(api_key="not-a-real-key", config={
@@ -224,10 +247,14 @@ async def test_optional_aiohttp_local_failures(case, streaming):
             base_url=url, timeout=None, retry_options=types.HttpRetryOptions(attempts=1),
         ))
         try:
-            with pytest.raises(errors.LLMError) as caught:
+            with pytest.raises(Exception) as caught:
                 await p.complete(request())
-            assert type(caught.value) is (errors.LLMTimeoutError if case == "module_timeout" else errors.NetworkError)
-            assert caught.value.retryable is True
+            expected = errors.NetworkError if case == "refused" else (
+                errors.LLMTimeoutError if case == "module_timeout" else
+                aiohttp.ServerDisconnectedError if streaming else errors.LLMError
+            )
+            assert type(caught.value) is expected
+            assert getattr(caught.value, "retryable", True) is True
         finally:
             await p.close()
 

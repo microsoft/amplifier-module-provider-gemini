@@ -2640,7 +2640,7 @@ class GeminiProvider:
                 raise LLMTimeoutError(
                     f"Request timed out after {self.timeout}s",
                     provider="gemini",
-                    retryable=True,
+                    retryable=not image_request,
                 ) from e
             except RateLimitError as e:
                 # Fail-fast: if retry_after exceeds max_delay, mark non-retryable
@@ -2816,11 +2816,11 @@ class GeminiProvider:
                 )
                 from ._network_errors import transport_error_class, response_received
 
-                error_class = (None if response_received() else transport_error_class(e)) or LLMError
+                error_class = (None if image_request or response_received() else transport_error_class(e)) or LLMError
                 raise error_class(
                     error_msg,
                     provider="gemini",
-                    retryable=True,
+                    retryable=not image_request,
                 ) from e
 
         async def _do_complete():
@@ -3144,7 +3144,7 @@ class GeminiProvider:
                 # any chunk arrived, preserve the prior exception unchanged,
                 # even without hooks or displayable text (e.g. a heartbeat).
                 error_class = transport_error_class(_exc)
-                if not chunk_received and not response_received() and error_class is not None:
+                if not image_request and not chunk_received and not response_received() and error_class is not None:
                     raise error_class(
                         IMAGE_ERROR if image_request else str(_exc),
                         provider="gemini", retryable=True,
