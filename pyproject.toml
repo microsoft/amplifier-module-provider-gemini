@@ -56,6 +56,7 @@ markers = [
 
 [dependency-groups]
 dev = [
+    "aiohttp>=3.10,<4",
     "amplifier-core>=1.6.0",
     "google-api-core>=2.0.0",
     "pytest>=9.0.3",

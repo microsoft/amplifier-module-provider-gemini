@@ -23,7 +23,7 @@ import re
 import time
 from urllib.parse import quote, urlencode
 import uuid
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from typing import Any
 from typing import TYPE_CHECKING
 
@@ -2615,16 +2615,11 @@ class GeminiProvider:
                 )
             return client
 
-        async def _do_complete():
-            """Single API call attempt with SDK → kernel error translation."""
+        @contextmanager
+        def _translate_errors(*, translate_unknown=True):
+            """Use one SDK error mapping for both completion modes."""
             try:
-                # Call Gemini API (use .aio for async)
-                return await asyncio.wait_for(
-                    transport_client().aio.models.generate_content(
-                        model=model, contents=all_messages, config=config
-                    ),
-                    timeout=self.timeout,
-                )
+                yield
             except asyncio.TimeoutError as e:
                 raise LLMTimeoutError(
                     f"Request timed out after {self.timeout}s",
@@ -2796,7 +2791,11 @@ class GeminiProvider:
                             retryable=True,
                         ) from e
 
-                # Unknown errors default to retryable per design doc
+                # Streaming transport errors keep their earlier class. There
+                # is no transport evidence here that proves no response arrived.
+                if not translate_unknown:
+                    raise
+                # Unknown non-streaming errors remain retryable as before.
                 details = getattr(e, "details", None)
                 error_msg = (
                     IMAGE_ERROR if image_request else json.dumps(details)
@@ -2808,6 +2807,16 @@ class GeminiProvider:
                     provider="gemini",
                     retryable=True,
                 ) from e
+
+        async def _do_complete():
+            """Single API call attempt with SDK → kernel error translation."""
+            with _translate_errors():
+                return await asyncio.wait_for(
+                    transport_client().aio.models.generate_content(
+                        model=model, contents=all_messages, config=config
+                    ),
+                    timeout=self.timeout,
+                )
 
         async def _on_retry(attempt: int, delay: float, error: LLMError):
             """Callback invoked before each retry sleep."""
@@ -2906,6 +2915,7 @@ class GeminiProvider:
             current_block_type: str | None = None
             seq: dict[int, int] = {}          # block_index -> next sequence number
             partial_emitted = False
+            chunk_received = False
             hooks_available = bool(
                 self.coordinator and hasattr(self.coordinator, "hooks")
             )
@@ -3001,6 +3011,7 @@ class GeminiProvider:
                             retryable=True,
                         ) from _te
 
+                    chunk_received = True
                     # Capture usage (present only on the final chunk)
                     _um = getattr(chunk, "usage_metadata", None)
                     if _um:
@@ -3116,6 +3127,12 @@ class GeminiProvider:
             except LLMError:
                 raise
             except Exception as _exc:
+                # The SDK defers the HTTP send until the first anext(). Once
+                # any chunk arrived, preserve the prior exception unchanged,
+                # even without hooks or displayable text (e.g. a heartbeat).
+                if not image_request and not chunk_received:
+                    with _translate_errors(translate_unknown=False):
+                        raise
                 if partial_emitted and hooks_available:
                     await self.coordinator.hooks.emit(
                         "llm:stream_aborted",
