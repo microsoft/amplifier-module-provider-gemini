@@ -1,0 +1,191 @@
+"""Shared status errors before the first answer; real SDK, loopback only."""
+import asyncio
+import json
+from contextlib import asynccontextmanager
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import httpx
+import pytest
+from amplifier_core import llm_errors as errors
+from amplifier_core.message_models import ChatRequest, ImageBlock, Message
+from google import genai
+from google.genai import errors as sdk_errors, types
+
+from amplifier_module_provider_gemini import GeminiProvider
+
+
+@asynccontextmanager
+async def endpoint(case):
+    tasks, sends = set(), []
+
+    async def handle(reader, writer):
+        task = asyncio.current_task()
+        tasks.add(task)
+        try:
+            head = await reader.readuntil(b"\r\n\r\n")
+            length = next((int(line.split(b":", 1)[1]) for line in head.split(b"\r\n")
+                           if line.lower().startswith(b"content-length:")), 0)
+            await reader.readexactly(length)
+            sends.append(head)
+            if case == "closed":
+                return
+            if case == "no_answer":
+                await asyncio.Event().wait()
+            status = case if isinstance(case, int) else 200
+            headers = b""
+            if case == "redirect":
+                status = 307
+                headers = b"Location: http://127.0.0.1:1/refused\r\n"
+                body = b"redirect body"
+            elif case == "cut":
+                writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 10000\r\n\r\npartial")
+                await writer.drain()
+                return
+            elif isinstance(case, str) and case.endswith("_error"):
+                headers = b"Content-Type: text/event-stream\r\n"
+                body = b""
+                if case == "heartbeat_error":
+                    body += b"data: {}\n\n"
+                if case == "text_error":
+                    body += b'data: {"candidates":[{"content":{"parts":[{"text":"partial"}],"role":"model"}}]}\n\n'
+                body += b'data: {"error":{"code":503,"message":"local unavailable","status":"UNAVAILABLE"}}\n\n'
+            else:
+                headers = b"Content-Type: application/json\r\nRetry-After: 0\r\n"
+                body = json.dumps({"error": {"code": status, "message": "local error", "status": "ERROR"}}).encode()
+            writer.write(b"HTTP/1.1 " + str(status).encode() + b" Test\r\n" + headers
+                         + b"Content-Length: " + str(len(body)).encode() + b"\r\n\r\n" + body)
+            await writer.drain()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+            tasks.discard(task)
+
+    server = await asyncio.start_server(handle, "127.0.0.1", 0)
+    try:
+        yield f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}", sends
+    finally:
+        server.close()
+        pending = list(tasks)
+        for task in pending:
+            task.cancel()
+        await asyncio.gather(*pending, return_exceptions=True)
+        await server.wait_closed()
+
+
+@asynccontextmanager
+async def provider(url, streaming, backend, *, sdk_attempts=1, module_retries=0):
+    p = GeminiProvider(api_key="not-a-real-key", config={
+        "max_retries": module_retries, "use_streaming": streaming,
+        "min_retry_delay": 0.001, "retry_jitter": False, "max_concurrent_requests": 0,
+    })
+    http = httpx.AsyncClient(base_url=url, follow_redirects=True) if backend == "httpx" else None
+    p._client = genai.Client(api_key="not-a-real-key", vertexai=False, http_options=types.HttpOptions(
+        base_url=url, timeout=None, httpx_async_client=http,
+        retry_options=types.HttpRetryOptions(attempts=sdk_attempts, initial_delay=0.001, jitter=0),
+    ))
+    try:
+        assert p.client._api_client._use_aiohttp() is (backend == "aiohttp")
+        yield p
+    finally:
+        await p.close()
+        if http is not None:
+            await http.aclose()
+
+
+def request():
+    return ChatRequest(messages=[Message(role="user", content="hello")])
+
+
+STATUS = {400: errors.InvalidRequestError, 401: errors.AuthenticationError,
+          403: errors.AccessDeniedError, 404: errors.InvalidRequestError,
+          429: errors.RateLimitError, 500: errors.ProviderUnavailableError,
+          503: errors.ProviderUnavailableError}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("backend", ["aiohttp", "httpx"])
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize("status,expected", STATUS.items())
+async def test_real_status_mapping(backend, streaming, status, expected):
+    async with endpoint(status) as (url, sends):
+        async with provider(url, streaming, backend) as p:
+            with pytest.raises(expected) as caught:
+                await p.complete(request())
+            assert type(caught.value) is expected
+            assert caught.value.status_code == status
+            assert caught.value.retryable is (status == 429 or status >= 500)
+            assert len(sends) == 1
+            assert type(caught.value.__cause__) is (sdk_errors.ServerError if status >= 500 else sdk_errors.ClientError)
+            if status in (429, 500, 503):
+                assert caught.value.retry_after == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("backend", ["aiohttp", "httpx"])
+@pytest.mark.parametrize("case", ["first_error", "heartbeat_error", "text_error"])
+@pytest.mark.parametrize("with_hooks", [False, True])
+async def test_stream_status_after_any_chunk_stays_raw(backend, case, with_hooks):
+    async with endpoint(case) as (url, sends):
+        async with provider(url, True, backend) as p:
+            if with_hooks:
+                p.coordinator = SimpleNamespace(hooks=SimpleNamespace(emit=AsyncMock()))
+            expected = errors.ProviderUnavailableError if case == "first_error" else sdk_errors.ServerError
+            with pytest.raises(expected) as caught:
+                await p.complete(request())
+            assert type(caught.value) is expected
+            assert len(sends) == 1  # No new module retry on the streaming path.
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize("backend", ["aiohttp", "httpx"])
+@pytest.mark.parametrize("case", ["redirect", "cut", "closed"])
+async def test_transport_errors_keep_main_class(streaming, backend, case):
+    async with endpoint(case) as (url, sends):
+        async with provider(url, streaming, backend) as p:
+            with pytest.raises(Exception) as caught:
+                await p.complete(request())
+            if not streaming:
+                assert type(caught.value) is errors.LLMError
+            elif backend == "httpx":
+                assert type(caught.value) is (httpx.ConnectError if case == "redirect" else httpx.RemoteProtocolError)
+            else:
+                import aiohttp
+                assert type(caught.value) is {"redirect": aiohttp.ClientConnectorError,
+                                             "cut": aiohttp.ClientPayloadError,
+                                             "closed": aiohttp.ServerDisconnectedError}[case]
+            assert len(sends) >= 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize("backend", ["aiohttp", "httpx"])
+async def test_sdk_and_module_retries_keep_their_counts(streaming, backend):
+    async with endpoint(503) as (url, sends):
+        async with provider(url, streaming, backend, sdk_attempts=2, module_retries=2) as p:
+            with pytest.raises(errors.ProviderUnavailableError):
+                await p.complete(request())
+            assert len(sends) == (2 if streaming else 6)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize("code", [401, 429, 503])
+async def test_image_status_keeps_main_class_and_retryable(streaming, code):
+    image = ChatRequest(messages=[Message(role="user", content=[ImageBlock(source={
+        "type": "base64", "media_type": "image/png", "data": "bG9jYWw=",
+    })])])
+    p = GeminiProvider(api_key="not-a-real-key", config={"use_streaming": streaming, "max_retries": 0})
+    original = (sdk_errors.ServerError if code >= 500 else sdk_errors.ClientError)(code, {"error": {"message": "private"}})
+    method = "generate_content_stream" if streaming else "generate_content"
+    p._client = SimpleNamespace(aio=SimpleNamespace(models=SimpleNamespace(**{method: AsyncMock(side_effect=original)})))
+    # An injected fake has no SDK route. This test reaches only the private
+    # translator; public media admission remains covered by the media tests.
+    p._client_uses_canonical_developer_route = True
+    p._count_route_client = p._client
+    with pytest.raises(errors.LLMError) as caught:
+        await p._complete_chat_request(image, validate_media=lambda stage: None)
+    assert type(caught.value) is (errors.LLMError if streaming else STATUS[code])
+    assert caught.value.retryable is (not streaming and code != 401)
+    assert "private" not in str(caught.value)

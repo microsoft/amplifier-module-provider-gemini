@@ -1,10 +1,8 @@
 """Choice B: aiohttp, redirects and image-bearing retry parity with main."""
 import asyncio
-import errno
 import importlib.util
 from contextlib import asynccontextmanager
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import aiohttp
@@ -15,7 +13,6 @@ from google import genai
 from google.genai import types
 
 from amplifier_module_provider_gemini import GeminiProvider
-from amplifier_module_provider_gemini import _network_errors as network
 
 spec = importlib.util.spec_from_file_location("gemini_matrix3", Path(__file__).with_name("test_network_errors.py"))
 matrix = importlib.util.module_from_spec(spec)
@@ -76,19 +73,6 @@ async def test_aiohttp_redirect_connector_error_keeps_old_class(streaming):
             await asyncio.wait_for(p.complete(matrix.request()), 15)
         assert type(caught.value) is (aiohttp.ClientConnectorError if streaming else errors.LLMError)
         assert len(sends) in {1, 2}  # The SDK's inner retry varies by version.
-
-
-@pytest.mark.asyncio
-async def test_aiohttp_proxy_failure_is_never_promoted():
-    key = SimpleNamespace(host="127.0.0.1", port=9, is_ssl=False, ssl=True)
-    proxy_error = aiohttp.ClientProxyConnectionError(key, OSError(errno.ECONNREFUSED, "local proxy"))
-    async with matrix.endpoint("refused") as url:
-        async with aiohttp_provider(url, True) as p:
-            with network.observe_response():
-                network.watch_response(p.client)
-                assert not network.observation_confirmed()
-                assert network.transport_error_class(proxy_error) is None
-                assert network.transport_error_class(aiohttp.ClientConnectorError(key, proxy_error)) is None
 
 
 @pytest.mark.asyncio

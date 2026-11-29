@@ -13,7 +13,7 @@ import pytest
 from amplifier_core import llm_errors as errors
 from amplifier_core.message_models import ChatRequest, Message
 from google import genai
-from google.genai import errors as sdk_errors, types
+from google.genai import types
 
 from amplifier_module_provider_gemini import GeminiProvider
 
@@ -148,21 +148,21 @@ async def failing_provider(case, streaming=False, **config):
 
 
 CASES = {
-    "refused": (errors.NetworkError, errors.NetworkError),
-    "closed": (errors.NetworkError, errors.NetworkError),
-    "dns": (errors.NetworkError, errors.NetworkError),
-    "tls": (errors.NetworkError, errors.NetworkError),
+    "refused": (errors.LLMError, httpx.ConnectError),
+    "closed": (errors.LLMError, httpx.RemoteProtocolError),
+    "dns": (errors.LLMError, httpx.ConnectError),
+    "tls": (errors.LLMError, httpx.ConnectError),
     "certificate": (errors.LLMError, httpx.ConnectError),
     "proxy": (errors.LLMError, httpx.ProxyError),
-    "sdk_timeout": (errors.LLMTimeoutError, errors.LLMTimeoutError),
-    "sdk_no_answer": (errors.LLMTimeoutError, errors.LLMTimeoutError),
+    "sdk_timeout": (errors.LLMError, httpx.ReadTimeout),
+    "sdk_no_answer": (errors.LLMError, httpx.ReadTimeout),
     "module_timeout": (errors.LLMTimeoutError, errors.LLMTimeoutError),
     "unsupported_protocol": (errors.LLMError, httpx.UnsupportedProtocol),
     "invalid_url": (errors.LLMError, httpx.InvalidURL),
-    "5xx": (errors.ProviderUnavailableError, sdk_errors.ServerError),
-    "overloaded": (errors.ProviderUnavailableError, sdk_errors.ServerError),
-    "rate_limit": (errors.RateLimitError, sdk_errors.ClientError),
-    "auth": (errors.AuthenticationError, sdk_errors.ClientError),
+    "5xx": (errors.ProviderUnavailableError, errors.ProviderUnavailableError),
+    "overloaded": (errors.ProviderUnavailableError, errors.ProviderUnavailableError),
+    "rate_limit": (errors.RateLimitError, errors.RateLimitError),
+    "auth": (errors.AuthenticationError, errors.AuthenticationError),
 }
 
 
@@ -186,8 +186,8 @@ async def test_failure_matrix(case, expected, streaming):
         events = [data for name, data in hooks.events if name == "llm:response"]
         assert len(events) == 1
         assert set(events[0]) == {"provider", "model", "status", "duration_ms", "error"}
-        assert events[0]["error"] == (str(error) or f"{type(error.__cause__).__name__}: (no message)")
-        if case in {"refused", "closed", "dns", "tls", "sdk_timeout", "sdk_no_answer"}:
+        assert events[0]["error"] == (str(error) or f"{type(error).__name__}: (no message)")
+        if not streaming and case in {"refused", "closed", "dns", "tls", "sdk_timeout", "sdk_no_answer"}:
             expected_message = str(error.__cause__)
             if not streaming and not expected_message:
                 expected_message = f"{type(error.__cause__).__name__}: (no message)"
@@ -280,27 +280,3 @@ async def test_failure_reading_response_body_is_not_promoted(streaming, transpor
         assert type(caught.value) is (transport_error if streaming else errors.LLMError)
         if streaming:
             assert caught.value is original
-
-
-@pytest.mark.asyncio
-async def test_response_observation_is_task_and_attempt_local():
-    from amplifier_module_provider_gemini._network_errors import (
-        _received_headers, observe_response, response_received,
-    )
-    ready, done = asyncio.Event(), asyncio.Event()
-
-    async def received():
-        with observe_response():
-            await asyncio.create_task(_received_headers(None))
-            ready.set()
-            await done.wait()
-            assert response_received()
-        assert not response_received()
-
-    async def not_received():
-        await ready.wait()
-        with observe_response():
-            assert not response_received()
-            done.set()
-
-    await asyncio.gather(received(), not_received())

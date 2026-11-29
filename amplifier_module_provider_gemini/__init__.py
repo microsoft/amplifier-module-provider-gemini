@@ -23,7 +23,7 @@ import re
 import time
 from urllib.parse import quote, urlencode
 import uuid
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from typing import Any
 from typing import TYPE_CHECKING
 
@@ -42,7 +42,6 @@ from amplifier_core.llm_errors import ContextLengthError
 from amplifier_core.llm_errors import InvalidRequestError
 from amplifier_core.llm_errors import LLMError
 from amplifier_core.llm_errors import LLMTimeoutError
-from amplifier_core.llm_errors import NetworkError
 from amplifier_core.llm_errors import NotFoundError
 from amplifier_core.llm_errors import ProviderUnavailableError
 from amplifier_core.llm_errors import RateLimitError
@@ -2558,13 +2557,6 @@ class GeminiProvider:
             # bytes/URLs). Do not parse, truncate, or publish that echo.
             if image_request:
                 return IMAGE_ERROR
-            if (
-                not str(exc) and isinstance(exc, (NetworkError, LLMTimeoutError))
-                and exc.__cause__ is not None
-            ):
-                # A newly typed transport error retains even an empty SDK
-                # message. Keep the pre-existing event's diagnostic fallback.
-                return f"{type(exc.__cause__).__name__}: (no message)"
             return str(exc) or f"{type(exc).__name__}: (no message)"
 
         try:
@@ -2615,27 +2607,19 @@ class GeminiProvider:
         # sees LLMError (and checks retryable) rather than raw SDK exceptions.
 
         def transport_client():
-            from ._network_errors import watch_response
-
             validate_media("transport")
             client = self.client
-            watch_response(client)
             if native_images and not self._chat_image_route():
                 raise InvalidRequestError(
                     "Gemini image transport route changed", provider=self.name
                 )
             return client
 
-        async def _sdk_complete():
-            """Single API call attempt with SDK → kernel error translation."""
+        @contextmanager
+        def _translate_errors(*, translate_unknown=True):
+            """Use one SDK error mapping for both completion modes."""
             try:
-                # Call Gemini API (use .aio for async)
-                return await asyncio.wait_for(
-                    transport_client().aio.models.generate_content(
-                        model=model, contents=all_messages, config=config
-                    ),
-                    timeout=self.timeout,
-                )
+                yield
             except asyncio.TimeoutError as e:
                 raise LLMTimeoutError(
                     f"Request timed out after {self.timeout}s",
@@ -2807,27 +2791,32 @@ class GeminiProvider:
                             retryable=True,
                         ) from e
 
-                # Unknown errors default to retryable per design doc
+                # Streaming transport errors keep their earlier class. There
+                # is no transport evidence here that proves no response arrived.
+                if not translate_unknown:
+                    raise
+                # Unknown non-streaming errors remain retryable as before.
                 details = getattr(e, "details", None)
                 error_msg = (
                     IMAGE_ERROR if image_request else json.dumps(details)
                     if details is not None
                     else (str(e) or f"{type(e).__name__}: (no message)")
                 )
-                from ._network_errors import transport_error_class, response_received
-
-                error_class = (None if image_request or response_received() else transport_error_class(e)) or LLMError
-                raise error_class(
+                raise LLMError(
                     error_msg,
                     provider="gemini",
                     retryable=True,
                 ) from e
 
         async def _do_complete():
-            from ._network_errors import observe_response
-
-            with observe_response():
-                return await _sdk_complete()
+            """Single API call attempt with SDK → kernel error translation."""
+            with _translate_errors():
+                return await asyncio.wait_for(
+                    transport_client().aio.models.generate_content(
+                        model=model, contents=all_messages, config=config
+                    ),
+                    timeout=self.timeout,
+                )
 
         async def _on_retry(attempt: int, delay: float, error: LLMError):
             """Callback invoked before each retry sleep."""
@@ -2907,7 +2896,7 @@ class GeminiProvider:
         if isinstance(_meta, dict) and _meta.get("stream") is False:
             _use_streaming = False
 
-        async def _sdk_complete_streaming():
+        async def _do_complete_streaming():
             """Streaming API call with contract-compliant event emission.
 
             Iterates generate_content_stream chunks, synthesises block
@@ -3138,17 +3127,12 @@ class GeminiProvider:
             except LLMError:
                 raise
             except Exception as _exc:
-                from ._network_errors import transport_error_class, response_received
-
                 # The SDK defers the HTTP send until the first anext(). Once
                 # any chunk arrived, preserve the prior exception unchanged,
                 # even without hooks or displayable text (e.g. a heartbeat).
-                error_class = transport_error_class(_exc)
-                if not image_request and not chunk_received and not response_received() and error_class is not None:
-                    raise error_class(
-                        IMAGE_ERROR if image_request else str(_exc),
-                        provider="gemini", retryable=True,
-                    ) from _exc
+                if not image_request and not chunk_received:
+                    with _translate_errors(translate_unknown=False):
+                        raise
                 if partial_emitted and hooks_available:
                     await self.coordinator.hooks.emit(
                         "llm:stream_aborted",
@@ -3161,12 +3145,6 @@ class GeminiProvider:
                         },
                     )
                 raise
-
-        async def _do_complete_streaming():
-            from ._network_errors import observe_response
-
-            with observe_response():
-                return await _sdk_complete_streaming()
 
         async def _do_complete_streaming_guarded():
             """Semaphore-gated streaming wrapper.
