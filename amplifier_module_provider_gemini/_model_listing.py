@@ -22,6 +22,15 @@ _FAMILY = re.compile(
     re.IGNORECASE,
 )
 _MEDIA = re.compile(r"(?:^|[-/])(?:image|video|audio|tts|embedding|imagen|veo)(?:[-/]|$)", re.I)
+_CHAT_METHODS = frozenset({"generateContent", "streamGenerateContent"})
+# These API IDs do not encode a Pro/Flash tier. Keep them alongside numeric
+# winners only when the discovered record advertises chat generation.
+_UNTIERED_CHAT_IDS = frozenset({
+    "gemini-4-argon",
+    "gemini-4-carbon",
+    "gemini-4-hydrogen",
+    "gemini-4-neon",
+})
 
 
 def _family(model_id: str):
@@ -33,7 +42,7 @@ def _chat(record: dict[str, Any]) -> bool:
         return False
     methods = record.get("generation_methods")
     if methods is not None:
-        return bool({"generateContent", "streamGenerateContent"}.intersection(methods))
+        return bool(_CHAT_METHODS.intersection(methods))
     # Vertex publisher metadata may omit generation methods. A recognized
     # ordinary chat name is eligible, but does NOT manufacture capabilities.
     return _family(record["id"]) is not None
@@ -48,13 +57,17 @@ def _stamp_key(stamp: str) -> tuple[int, ...]:
 
 def _latest(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
     groups: dict[tuple[str, str], list[tuple[dict, Any]]] = {}
+    selected = []
     for record in records:
         match = _family(record["id"])
         if match:
             key = (match["scope"] or "").casefold(), match["tier"].casefold()
             groups.setdefault(key, []).append((record, match))
+        elif record["id"] in _UNTIERED_CHAT_IDS and _CHAT_METHODS.intersection(
+            record.get("generation_methods") or ()
+        ):
+            selected.append(record)
 
-    selected = []
     for group in groups.values():
         def version(pair):
             match = pair[1]
@@ -170,7 +183,7 @@ def selector_schema() -> dict:
             },
             "latest_per_tier": {
                 "type": "boolean", "default": False,
-                "description": "Latest numeric Gemini Pro/Flash/Flash-Lite per resource scope, plus a strictly newer preview; alias before matching snapshot. Unknown names omitted.",
+                "description": "Latest numeric Gemini Pro/Flash/Flash-Lite per resource scope, plus a strictly newer preview; alias before matching snapshot. Also retain the named Gemini 4 chat IDs when chat generation is advertised. Other unknown names omitted.",
             },
         },
     }

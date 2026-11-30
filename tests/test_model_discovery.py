@@ -41,10 +41,11 @@ def isolated_sdk_environment(monkeypatch):
 @asynccontextmanager
 async def provider_at(
     handler, *, config=None, key="fixture-blue", host="blue.invalid", vertex=False,
+    api_version=None,
 ):
     """Use a real SDK client, explicit fake account/endpoint and mock HTTP only."""
     sent = []
-    api_version = "v1" if vertex else "v1beta"
+    api_version = api_version or ("v1" if vertex else "v1beta")
     path = "publishers/google/models" if vertex else "models"
 
     def respond(request):
@@ -248,6 +249,53 @@ async def test_defaults_custom_unfiltered_and_empty_through_real_sdk():
         assert await provider.list_models(filters={"include": []}) == []
         assert all(not request.url.params for request in sent)
         assert len(sent) == 6
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("api_version", ["v1", "v1beta"])
+async def test_default_discovery_keeps_advertised_gemini_4_models(api_version):
+    named_ids = [
+        "gemini-4-argon",
+        "gemini-4-carbon",
+        "gemini-4-hydrogen",
+        "gemini-4-neon",
+    ]
+    numeric_ids = ["gemini-2.5-pro", "gemini-3.5-flash-lite", "gemini-3.8-flash"]
+    if api_version == "v1beta":
+        numeric_ids.append("gemini-3.1-pro-preview")
+    other_ids = ["gemini-3.7-flash", "gemini-4-argon-experimental", "gemini-4-neon-image"]
+    all_ids = named_ids + numeric_ids + other_ids
+    records = [
+        model(f"models/{name}", supportedGenerationMethods=["generateContent"])
+        for name in all_ids
+    ]
+    async with provider_at(
+        lambda _: httpx.Response(200, json={"models": records}),
+        api_version=api_version,
+    ) as (provider, sent):
+        assert await provider.list_models(filters={}) == envelope(all_ids)
+        assert await provider.list_models() == envelope(named_ids + numeric_ids)
+        assert await provider.list_models(filters={
+            "latest_per_tier": True, "exclude": ["gemini-4-neon"],
+        }) == envelope(named_ids[:-1] + numeric_ids)
+        assert len(sent) == 3
+
+
+@pytest.mark.asyncio
+async def test_named_gemini_4_models_require_explicit_chat_methods():
+    records = [
+        model("models/gemini-4-argon"),
+        model("models/gemini-4-neon", supportedGenerationMethods=["countTokens"]),
+    ]
+    async with provider_at(
+        lambda _: httpx.Response(200, json={"models": records}),
+    ) as (provider, sent):
+        assert await provider.list_models(filters={}) == envelope(
+            ["gemini-4-argon", "gemini-4-neon"]
+        )
+        assert await provider.list_models() == []
+        assert await provider.list_models(filters={"latest_per_tier": True}) == []
+        assert len(sent) == 3
 
 
 @pytest.mark.asyncio

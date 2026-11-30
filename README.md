@@ -222,8 +222,11 @@ When not configured, the defaults are:
   within each resource scope, plus a preview/experimental version only when
   strictly newer than that tier's stable version (or when no stable exists).
   Prefer an alias within the same version/channel, otherwise the newest dated
-  or numbered snapshot. Do not rank tiers against each other. Unknown families,
-  suffixes and unversioned `latest` aliases are omitted by this policy.
+  or numbered snapshot. Do not rank tiers against each other. This policy also
+  retains `gemini-4-argon`, `gemini-4-carbon`, `gemini-4-hydrogen`, and
+  `gemini-4-neon` when the bound API returns those IDs with a chat generation
+  method. These IDs are not ranked against numeric tiers. Other unknown
+  families, suffixes and unversioned `latest` aliases are omitted.
 
 Every explicit mapping **replaces**, rather than merges, the defaults:
 
