@@ -122,6 +122,39 @@ def _run_complete(provider: GeminiProvider, mock_response) -> None:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize(
+    "model,expected",
+    [
+        ("gemini-4-argon", "0.544"),
+        ("gemini-4-carbon", "0.544"),
+        ("gemini-4-neon", "0.408"),
+        ("gemini-4-hydrogen", "0.204"),
+    ],
+)
+def test_gemini4_usage_conversion_prices_cache_and_thinking(model, expected):
+    """Actual provider conversion bills fresh, implicit-cache and output once."""
+    provider = _make_provider(model=model)
+    response = _make_response(
+        prompt_token_count=120_000,
+        candidates_token_count=5_000,
+        thoughts_token_count=2_000,
+        cached_content_token_count=20_000,
+    )
+
+    result = provider._convert_to_chat_response(response, model=model)
+
+    assert result.usage is not None
+    assert result.usage.input_tokens == 120_000
+    assert result.usage.cache_read_tokens == 20_000
+    assert result.usage.cache_write_tokens is None
+    assert result.usage.output_tokens == 7_000
+    assert result.usage.reasoning_tokens == 2_000
+    # Carbon/Argon: 100K fresh * $4/M + 20K cached * $0.20/M + 7K output * $20/M.
+    assert isinstance(result.usage.cost_usd, Decimal)
+    assert result.usage.cost_usd == Decimal(expected)
+    assert getattr(result.usage, "cost_unpriced_model", None) is None
+
+
 def test_measured_scenario_output_tokens_include_thinking():
     """Reproduces the exact bug-report numbers end to end.
 

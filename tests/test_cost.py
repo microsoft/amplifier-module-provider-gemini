@@ -3,9 +3,8 @@
 Covers:
   (a) Flash flat rate: 1M input → $0.30
   (b) Flash lite flat rate: 1M output → $0.40
-  (c) Pro low tier (≤200K prompt): 1M input @ $1.25
-  (d) Pro high tier (>200K prompt): 1M input @ $2.50
-  (e) Pro-preview alias: same rates as 2.5-pro
+  (c–d) Redirected 2.5 Pro uses 3.8 Flash pricing without prompt tiers
+  (e) Pro-preview retains its separate tiered rates
   (f) Gemini-3-pro-preview tiered: low/high rates
   (g) Gemini-3.1-pro-preview alias: same rates as 3-pro-preview
   (h) Fresh-input subtraction: cost uses (prompt - cached) for input charge
@@ -29,7 +28,7 @@ Defect B regression tests (p–s): thinking tokens billed at output rate
   (s) thoughts_token_count=0 explicitly behaves like omission.
 
 Defect D regression tests (t–w): new-model rates + still-missing model
-  (t) gemini-3.5-flash flat rate: $1.50 / $9.00 / $0.15 per 1M
+  (t) gemini-3.5-flash uses 3.6 Flash promotional rates
   (u) gemini-3.6-flash flat rate: $1.50 / $7.50 / $0.15 per 1M
   (v) gemini-3.1-flash-lite flat rate: $0.25 / $1.50 / $0.025 per 1M
   (w) gemini-3.1-flash-image-preview remains unpriced (no confirmable
@@ -40,7 +39,63 @@ from datetime import date
 from decimal import Decimal
 from unittest.mock import MagicMock
 
+import pytest
+
 from amplifier_module_provider_gemini._cost import compute_cost
+
+
+# December 1 Standard rates, USD/M: fresh input / output / cached input.
+@pytest.mark.parametrize(
+    "model,rates",
+    [
+        ("gemini-4-argon", ("4", "20", "0.20")),
+        ("gemini-4-carbon", ("4", "20", "0.20")),
+        ("gemini-4-neon", ("3", "15", "0.15")),
+        ("gemini-4-hydrogen", ("1.50", "7.50", "0.075")),
+        ("gemini-2.5-flash", ("0.30", "2.50", "0.03")),
+        ("gemini-3.5-flash-lite", ("0.30", "2.50", "0.03")),
+        ("gemini-2.5-flash-lite", ("0.10", "0.40", "0.01")),
+    ],
+)
+@pytest.mark.parametrize(
+    "tokens,rate_index",
+    [
+        ({"prompt_token_count": 1_000_000}, 0),
+        ({"candidates_token_count": 1_000_000}, 1),
+        ({"thoughts_token_count": 1_000_000}, 1),
+        (
+            {
+                "prompt_token_count": 1_000_000,
+                "cached_content_token_count": 1_000_000,
+            },
+            2,
+        ),
+    ],
+    ids=["fresh", "visible-output", "thinking", "all-cached"],
+)
+@pytest.mark.parametrize(
+    "today", [date(2026, 11, 30), date(2026, 12, 1), date(2027, 1, 1)]
+)
+def test_december_standard_rate_components(model, rates, tokens, rate_index, today):
+    """New rates apply directly, without a December date switch or 200K tier."""
+    result = compute_cost(model, **tokens, today=today)
+    assert isinstance(result, Decimal)
+    assert result == Decimal(rates[rate_index])
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        "gemini-4-carbon-preview",
+        "gemini-4-carbon-2026-12-01",
+        "gemini-2.5-pro-unknown",
+        "gemini-2.5-flash-preview",
+        "gemini-3.5-flash-unknown",
+        "models/gemini-4-carbon",
+    ],
+)
+def test_pricing_does_not_infer_aliases_from_prefixes(model):
+    assert compute_cost(model, prompt_token_count=1_000) is None
 
 
 # ---------------------------------------------------------------------------
@@ -66,41 +121,38 @@ def test_flash_lite_output_cost():
 
 
 # ---------------------------------------------------------------------------
-# (c) Pro low tier (≤200K total prompt): 1M input @ $1.25/M
+# (c–d) Redirected Pro no longer has the historical 200K prompt tier
 # ---------------------------------------------------------------------------
-def test_pro_low_tier_input_cost():
-    """gemini-2.5-pro low tier (100K total prompt): 100K input → $0.125"""
-    # 100K tokens × $1.25/M = $0.125
+@pytest.mark.parametrize(
+    "prompt_tokens,expected",
+    [
+        (100_000, "0.075"),
+        (200_000, "0.15"),
+        (200_001, "0.15000075"),
+        (500_000, "0.375"),
+    ],
+)
+def test_pro_uses_flash_pricing_without_prompt_tiers(prompt_tokens, expected):
     result = compute_cost(
-        "gemini-2.5-pro", prompt_token_count=100_000, candidates_token_count=0
+        "gemini-2.5-pro",
+        prompt_token_count=prompt_tokens,
+        today=date(2026, 12, 1),
     )
-    assert result == Decimal("0.125"), f"Expected Decimal('0.125'), got {result!r}"
+    assert result == Decimal(expected)
 
 
 # ---------------------------------------------------------------------------
-# (d) Pro high tier (>200K total prompt): 1M input @ $2.50/M
+# (e) Pro-preview is not a documented billed alias
 # ---------------------------------------------------------------------------
-def test_pro_high_tier_input_cost():
-    """gemini-2.5-pro high tier (500K total prompt): 500K input → $1.25"""
-    # 500K tokens × $2.50/M = $1.25
-    result = compute_cost(
-        "gemini-2.5-pro", prompt_token_count=500_000, candidates_token_count=0
-    )
-    assert result == Decimal("1.25"), f"Expected Decimal('1.25'), got {result!r}"
-
-
-# ---------------------------------------------------------------------------
-# (e) Pro-preview alias: same rates as gemini-2.5-pro
-# ---------------------------------------------------------------------------
-def test_pro_preview_alias_low_tier():
-    """gemini-2.5-pro-preview: same low-tier rates as gemini-2.5-pro"""
-    result_pro = compute_cost(
-        "gemini-2.5-pro", prompt_token_count=100_000, candidates_token_count=0
-    )
+@pytest.mark.parametrize(
+    "prompt_tokens,expected", [(100_000, "0.125"), (500_000, "1.25")]
+)
+def test_pro_preview_retains_tiered_rates(prompt_tokens, expected):
+    """The exact 2.5 Pro redirect does not change unrelated preview prices."""
     result_preview = compute_cost(
-        "gemini-2.5-pro-preview", prompt_token_count=100_000, candidates_token_count=0
+        "gemini-2.5-pro-preview", prompt_token_count=prompt_tokens
     )
-    assert result_pro == result_preview
+    assert result_preview == Decimal(expected)
 
 
 # ---------------------------------------------------------------------------
@@ -137,8 +189,20 @@ def test_shutdown_model_returns_none_rather_than_an_invented_rate():
     is priced and tested above.
     Source: https://ai.google.dev/gemini-api/docs/deprecations
     """
-    assert compute_cost("gemini-3-pro-preview", prompt_token_count=100_000, candidates_token_count=0) is None
-    assert compute_cost("gemini-3.1-pro-preview", prompt_token_count=100_000, candidates_token_count=0) is not None
+    assert (
+        compute_cost(
+            "gemini-3-pro-preview", prompt_token_count=100_000, candidates_token_count=0
+        )
+        is None
+    )
+    assert (
+        compute_cost(
+            "gemini-3.1-pro-preview",
+            prompt_token_count=100_000,
+            candidates_token_count=0,
+        )
+        is not None
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -172,15 +236,15 @@ def test_fresh_input_subtraction():
 # ---------------------------------------------------------------------------
 def test_cached_request_does_not_double_charge():
     # 1M total prompt, all cached → fresh_input = 0 → only cache_read_rate applies.
-    # 1M > 200K threshold → HIGH tier: high_cache_read_per_m = $0.25/MTok
-    # Expected: 1_000_000 × $0.25 / 1_000_000 = $0.25
+    # Redirected Pro uses Flash's flat cached-input rate, not the old Pro tier.
     result = compute_cost(
         "gemini-2.5-pro",
         prompt_token_count=1_000_000,
         candidates_token_count=0,
         cached_content_token_count=1_000_000,
+        today=date(2026, 12, 1),
     )
-    assert result == Decimal("0.25")  # high-tier cache_read only (1M > 200K threshold)
+    assert result == Decimal("0.075")
 
 
 # ---------------------------------------------------------------------------
@@ -413,24 +477,39 @@ def test_thinking_and_candidate_tokens_both_billed():
 
 
 # ---------------------------------------------------------------------------
-# (t) gemini-3.5-flash flat rate: $1.50 / $9.00 / $0.15 per 1M
+# (t) Flash canonical rates and exact billed aliases preserve the January promo end
 # ---------------------------------------------------------------------------
-def test_gemini_3_5_flash_rates():
-    input_cost = compute_cost(
-        "gemini-3.5-flash", prompt_token_count=1_000_000, candidates_token_count=0
-    )
-    output_cost = compute_cost(
-        "gemini-3.5-flash", prompt_token_count=0, candidates_token_count=1_000_000
-    )
-    cache_cost = compute_cost(
+@pytest.mark.parametrize(
+    "model",
+    [
         "gemini-3.5-flash",
+        "gemini-3.6-flash",
+        "gemini-3.7-flash",
+        "gemini-3.8-flash",
+        "gemini-2.5-pro",
+    ],
+)
+@pytest.mark.parametrize(
+    "today,rates",
+    [
+        (date(2026, 12, 1), ("0.75", "3.75", "0.075")),
+        (date(2026, 12, 31), ("0.75", "3.75", "0.075")),
+        (date(2027, 1, 1), ("1.50", "7.50", "0.15")),
+    ],
+)
+def test_flash_canonical_and_billed_alias_rates(model, today, rates):
+    input_cost = compute_cost(model, prompt_token_count=1_000_000, today=today)
+    output_cost = compute_cost(model, candidates_token_count=1_000_000, today=today)
+    thinking_cost = compute_cost(model, thoughts_token_count=1_000_000, today=today)
+    cache_cost = compute_cost(
+        model,
         prompt_token_count=1_000_000,
-        candidates_token_count=0,
         cached_content_token_count=1_000_000,
+        today=today,
     )
-    assert input_cost == Decimal("1.50")
-    assert output_cost == Decimal("9.00")
-    assert cache_cost == Decimal("0.15")  # fresh_input=0 -> only cache_read applies
+    assert input_cost == Decimal(rates[0])
+    assert output_cost == thinking_cost == Decimal(rates[1])
+    assert cache_cost == Decimal(rates[2])
 
 
 # ---------------------------------------------------------------------------
@@ -444,20 +523,32 @@ def test_gemini_3_6_flash_rates():
     """
     promo = date(2026, 9, 15)
     input_cost = compute_cost(
-        "gemini-3.6-flash", prompt_token_count=1_000_000, candidates_token_count=0, today=promo
+        "gemini-3.6-flash",
+        prompt_token_count=1_000_000,
+        candidates_token_count=0,
+        today=promo,
     )
     output_cost = compute_cost(
-        "gemini-3.6-flash", prompt_token_count=0, candidates_token_count=1_000_000, today=promo
+        "gemini-3.6-flash",
+        prompt_token_count=0,
+        candidates_token_count=1_000_000,
+        today=promo,
     )
     assert input_cost == Decimal("0.75")
     assert output_cost == Decimal("3.75")
 
     after = date(2027, 1, 1)
     assert compute_cost(
-        "gemini-3.6-flash", prompt_token_count=1_000_000, candidates_token_count=0, today=after
+        "gemini-3.6-flash",
+        prompt_token_count=1_000_000,
+        candidates_token_count=0,
+        today=after,
     ) == Decimal("1.50")
     assert compute_cost(
-        "gemini-3.6-flash", prompt_token_count=0, candidates_token_count=1_000_000, today=after
+        "gemini-3.6-flash",
+        prompt_token_count=0,
+        candidates_token_count=1_000_000,
+        today=after,
     ) == Decimal("7.50")
 
 

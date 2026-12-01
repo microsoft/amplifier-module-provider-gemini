@@ -1,15 +1,25 @@
 """Gemini pricing rates and cost computation.
 
-Verification date: 2026-09-15 (every rate below re-read off the live pricing
+Baseline verification date: 2026-09-15 (every rate below re-read off the live pricing
 page, which was last updated 2026-09-11; gemini-3.7/3.8-flash and
 gemini-3.5-flash-lite added, gemini-3-pro-preview removed as shut down)
 Source: https://ai.google.dev/gemini-api/docs/pricing
 
+December 1, 2026 Standard chat update (verified against the November 30 snapshot):
+https://aistudio.google.com/docs/pricing
+Gemini 4 Argon/Carbon use $4 / $20 / $0.20 per 1M fresh/output/cached tokens;
+Neon uses $3 / $15 / $0.15 and Hydrogen $1.50 / $7.50 / $0.075.
+Documented billed aliases use their canonical rates below. These are the new
+prices directly, not historical estimates selected by a December date switch.
+Other rate cards retain the baseline above. This estimates Standard chat token
+costs, not other service tiers, cache storage, grounding or specialized APIs.
+
 Promotional rates expire -- and a static table would not notice
 ----------------------------------------------------------------
-Gemini 3.6/3.7/3.8 Flash are on promotional pricing "through December 31,
-2026", after which input and output both DOUBLE (0.75 -> 1.50 and 3.75 ->
-7.50 per 1M). A table that hardcodes the promo rate silently under-reports
+Gemini 3.6/3.8 Flash and their billed aliases are on promotional pricing
+"through December 31, 2026", after which input, output and cached-input DOUBLE
+(0.75 -> 1.50, 3.75 -> 7.50 and 0.075 -> 0.15 per 1M). A table that hardcodes
+the promo rate silently under-reports
 cost by 2x from 2027-01-01 onward -- the failure is invisible, because a cost
 number that is merely wrong looks exactly like one that is right.
 
@@ -59,7 +69,7 @@ from decimal import Decimal
 
 _PER_M = Decimal(1_000_000)
 
-#: Gemini 3.6/3.7/3.8 Flash promotional pricing runs through this date.
+#: Gemini 3.6/3.8 Flash and billed-alias promotional pricing runs through this date.
 _FLASH_PROMO_END = date(2026, 12, 31)
 
 # _RATES maps model-id → {
@@ -80,11 +90,12 @@ _FLASH_PROMO_END = date(2026, 12, 31)
 #
 # Rates are in USD.
 
-def _flash_promo_rates() -> dict:
-    """Rates for the 3.6/3.7/3.8 Flash tier, promo and post-promo.
 
-    All three share one published price, so they share one constructor rather
-    than three hand-copied blocks that could drift apart.
+def _flash_promo_rates() -> dict:
+    """Rates for canonical 3.6/3.8 Flash models, promo and post-promo.
+
+    Both share one published price, so they share one constructor rather
+    than hand-copied blocks that could drift apart.
     """
     return {
         "input_per_m": Decimal("0.75"),
@@ -101,12 +112,32 @@ def _flash_promo_rates() -> dict:
 
 _RATES: dict[str, dict] = {
     # ------------------------------------------------------------------
-    # gemini-2.5-flash  (flat rate: $0.30 / $2.50 / $0.03 per 1M)
+    # Gemini 4 Standard: fresh input / output (including thinking) / cached input.
+    # Source: https://aistudio.google.com/docs/pricing#gemini-4-argon
+    # and #gemini-4-carbon, #gemini-4-neon, #gemini-4-hydrogen.
+    # November 30, 2026 snapshot: Carbon L125–144, Argon L344–363,
+    # Neon L607–622, Hydrogen L813–828. Use December 1 rates directly;
+    # no historical introductory rate or 200K prompt surcharge.
     # ------------------------------------------------------------------
-    "gemini-2.5-flash": {
-        "input_per_m": Decimal("0.30"),
-        "output_per_m": Decimal("2.50"),
-        "cache_read_per_m": Decimal("0.03"),
+    "gemini-4-argon": {
+        "input_per_m": Decimal("4.00"),
+        "output_per_m": Decimal("20.00"),
+        "cache_read_per_m": Decimal("0.20"),
+    },
+    "gemini-4-carbon": {
+        "input_per_m": Decimal("4.00"),
+        "output_per_m": Decimal("20.00"),
+        "cache_read_per_m": Decimal("0.20"),
+    },
+    "gemini-4-neon": {
+        "input_per_m": Decimal("3.00"),
+        "output_per_m": Decimal("15.00"),
+        "cache_read_per_m": Decimal("0.15"),
+    },
+    "gemini-4-hydrogen": {
+        "input_per_m": Decimal("1.50"),
+        "output_per_m": Decimal("7.50"),
+        "cache_read_per_m": Decimal("0.075"),
     },
     # ------------------------------------------------------------------
     # gemini-2.5-flash-lite  (flat rate: $0.10 / $0.40 / $0.01 per 1M)
@@ -117,21 +148,7 @@ _RATES: dict[str, dict] = {
         "cache_read_per_m": Decimal("0.01"),
     },
     # ------------------------------------------------------------------
-    # gemini-2.5-pro  (tiered at 200K total prompt tokens)
-    #   ≤200K: $1.25 / $10.00 / $0.125 per 1M
-    #   >200K: $2.50 / $15.00 / $0.25  per 1M
-    # ------------------------------------------------------------------
-    "gemini-2.5-pro": {
-        "input_per_m": Decimal("1.25"),
-        "output_per_m": Decimal("10.00"),
-        "cache_read_per_m": Decimal("0.125"),
-        "tier_threshold": 200_000,
-        "high_input_per_m": Decimal("2.50"),
-        "high_output_per_m": Decimal("15.00"),
-        "high_cache_read_per_m": Decimal("0.25"),
-    },
-    # ------------------------------------------------------------------
-    # gemini-2.5-pro-preview  (alias — same rates as gemini-2.5-pro)
+    # gemini-2.5-pro-preview (retains its existing tiered rates; not a billed alias)
     # ------------------------------------------------------------------
     "gemini-2.5-pro-preview": {
         "input_per_m": Decimal("1.25"),
@@ -175,23 +192,6 @@ _RATES: dict[str, dict] = {
         "high_cache_read_per_m": Decimal("0.40"),
     },
     # ------------------------------------------------------------------
-    # gemini-3.5-flash  (flat rate: $1.50 / $9.00 / $0.15 per 1M)
-    # Source: https://ai.google.dev/gemini-api/docs/pricing, "Gemini 3.5
-    # Flash" section, Standard tier (verified 2026-08-12; page states
-    # "Last updated 2026-08-11 UTC"). Output price is explicitly labelled
-    # "(including thinking tokens)" on the page.
-    # ------------------------------------------------------------------
-    "gemini-3.5-flash": {
-        "input_per_m": Decimal("1.50"),
-        "output_per_m": Decimal("9.00"),
-        "cache_read_per_m": Decimal("0.15"),
-    },
-    # ------------------------------------------------------------------
-    # gemini-3.6-flash  (flat rate: $1.50 / $7.50 / $0.15 per 1M)
-    # Source: https://ai.google.dev/gemini-api/docs/pricing, "Gemini 3.6
-    # Flash" section, Standard tier (verified 2026-08-12).
-    # ------------------------------------------------------------------
-    # ------------------------------------------------------------------
     # gemini-3.6-flash  (promo: $0.75 / $3.75 / $0.075 per 1M through
     # 2026-12-31; $1.50 / $7.50 / $0.15 from 2027-01-01)
     # Source: pricing page, "Gemini 3.6 Flash" section (verified 2026-09-15).
@@ -199,13 +199,6 @@ _RATES: dict[str, dict] = {
     # as if it were current, over-reporting this model's cost by 2x.
     # ------------------------------------------------------------------
     "gemini-3.6-flash": _flash_promo_rates(),
-    # ------------------------------------------------------------------
-    # gemini-3.7-flash  (same promo structure; THIS PROVIDER'S DEFAULT MODEL,
-    # and it was missing from this table entirely -- every call on the default
-    # model reported cost None.)
-    # Source: pricing page, "Gemini 3.7 Flash" section (verified 2026-09-15).
-    # ------------------------------------------------------------------
-    "gemini-3.7-flash": _flash_promo_rates(),
     # ------------------------------------------------------------------
     # gemini-3.8-flash  (GA 2026-09-02, same promo structure)
     # Source: pricing page, "Gemini 3.8 Flash" section (verified 2026-09-15).
@@ -260,10 +253,22 @@ _RATES: dict[str, dict] = {
 }
 
 
+# Exact documented billing redirects only; this does not change request routing.
+# https://aistudio.google.com/docs/pricing#gemini-2.5-pro (snapshot L3635–3641)
+# https://aistudio.google.com/docs/pricing#gemini-2.5-flash (snapshot L3852–3859)
+# https://aistudio.google.com/docs/deprecations (November 30 snapshot L110–134)
+# Canonical lookup keeps the January 1 Flash promo end consistent for aliases.
+_BILLED_ALIASES: dict[str, str] = {
+    "gemini-2.5-pro": "gemini-3.8-flash",
+    "gemini-2.5-flash": "gemini-3.5-flash-lite",
+    "gemini-3.5-flash": "gemini-3.6-flash",
+    "gemini-3.7-flash": "gemini-3.8-flash",
+}
+
+
 # ---------------------------------------------------------------------------
 # Public API
 # ---------------------------------------------------------------------------
-
 
 
 def _rates_effective_on(rates: dict, today: date) -> dict:
@@ -293,6 +298,7 @@ def compute_cost(
     ----------
     model:
         Gemini model identifier (e.g. ``"gemini-2.5-flash"``).
+        Exact documented billed aliases use the canonical model's rates.
     prompt_token_count:
         TOTAL input tokens (``usage_metadata.prompt_token_count``).
         Includes cached tokens — fresh input is derived by subtraction.
@@ -322,7 +328,7 @@ def compute_cost(
         A model Google has shut down is deliberately absent from the table and
         so returns ``None`` rather than a rate this repo would have to invent.
     """
-    rates = _RATES.get(model)
+    rates = _RATES.get(_BILLED_ALIASES.get(model, model))
     if rates is None:
         return None
 
