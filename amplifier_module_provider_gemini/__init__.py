@@ -1303,19 +1303,51 @@ class GeminiProvider:
         return capability if getattr(capability, "enabled", False) is True else None
 
     def _media_attempt_guard(self, request: ChatRequest, options: dict[str, Any]):
-        # The wrapper supplies the exact private request. Legacy direct inline
-        # callers (no bound capability or reference carrier) remain supported.
-        capability = self._session_media_capability()
-        requires_witness = capability is not None or any(
-            _SESSION_MEDIA_CAPABILITY in (message.metadata or {})
-            for message in request.messages
-        )
+        # Capability availability is not evidence of preparation: the host
+        # deliberately skips preparation for ordinary text. Marked carriers
+        # (including warning-only projections) always need a witness. Images
+        # in a managed session also need one, even if their marker was removed
+        # or they were admitted through the host's request-only image path.
+        # Legacy direct inline callers without a capability remain supported.
+        lookup = getattr(self.coordinator, "get_capability", None)
+        # A disabled binding is still managed media, not the legacy unbound
+        # inline path. Keep raw presence separate from admission.
+        capability = lookup(_SESSION_MEDIA_CAPABILITY) if callable(lookup) else None
+        requires_witness = False
 
         def validate(purpose: str) -> None:
+            nonlocal requires_witness
+            # Recheck at every count/send boundary, and never downgrade an
+            # attempt once it has needed a witness. Hooks and retries must not
+            # turn marker/content removal or capability replacement into a
+            # validation bypass.
+            current_lookup = getattr(self.coordinator, "get_capability", None)
+            current_capability = (
+                current_lookup(_SESSION_MEDIA_CAPABILITY)
+                if callable(current_lookup) else None
+            )
+            requires_witness = requires_witness or any(
+                _SESSION_MEDIA_CAPABILITY in (message.metadata or {})
+                for message in request.messages
+            ) or (
+                (capability is not None or current_capability is not None)
+                # Match the adapter's actual image input slots, not arbitrary
+                # tool argument/result JSON that happens to contain media keys.
+                and any(
+                    tool_has_images(message.get("content"))
+                    for message in normalize_results(
+                        [message.model_dump() for message in request.messages]
+                    )
+                )
+            )
             if not requires_witness:
                 return
             try:
-                if capability is not None and self._session_media_capability() is capability:
+                if (
+                    capability is not None
+                    and current_capability is capability
+                    and getattr(capability, "enabled", False) is True
+                ):
                     result = capability.validate(
                         request, purpose=purpose, request_options=options
                     )
