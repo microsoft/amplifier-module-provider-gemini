@@ -636,9 +636,9 @@ multimodal function responses use the original `functionResponse.parts` for
 PNG/JPEG/WebP pixels. Supported exact endpoints are `gemini-3.8-flash`,
 `gemini-3.7-flash`, `gemini-3.6-flash`, `gemini-3.5-flash`,
 `gemini-3.5-flash-lite`, `gemini-3.1-flash-lite`, `gemini-3.1-pro-preview`,
-`gemini-3.1-pro-preview-customtools`, `gemini-3-flash-preview`, and the separately
-named `gemini-4-hydrogen` example. This is not blanket Gemini 2.5 or all-model
-tool-image support. The provider does not change model, account, endpoint,
+`gemini-3.1-pro-preview-customtools`, `gemini-3-flash-preview`, `gemini-4-neon`,
+`gemini-4-carbon`, and `gemini-4-hydrogen`. This is not blanket Gemini 2.5 or
+all-model tool-image support. The provider does not change model, account, endpoint,
 thinking/signatures, retry policy or continuation to send an image.
 
 Canonical correlated `role=tool` text/image lists and Core `ToolResultBlock.output`

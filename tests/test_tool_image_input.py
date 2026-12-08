@@ -141,8 +141,8 @@ def test_indexed_support_checks_original_positions_and_effective_model():
 @pytest.mark.parametrize(
     "model,tool_images",
     [
-        ("gemini-4-neon", False),
-        ("gemini-4-carbon", False),
+        ("gemini-4-neon", True),
+        ("gemini-4-carbon", True),
         ("gemini-4-argon", False),
         ("gemini-4-hydrogen", True),
     ],
