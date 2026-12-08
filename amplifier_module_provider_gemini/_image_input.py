@@ -14,6 +14,7 @@ from pydantic import BaseModel
 # or live inference qualification. Unknown/specialized/Vertex routes stay explicit.
 USER_IMAGE_MODELS = frozenset(
     {
+        "gemini-4-neon",
         "gemini-4-carbon",
         "gemini-4-argon",
         "gemini-4-hydrogen",
