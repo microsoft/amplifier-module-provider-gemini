@@ -138,6 +138,33 @@ def test_indexed_support_checks_original_positions_and_effective_model():
     assert p._client is None
 
 
+@pytest.mark.parametrize(
+    "model,tool_images",
+    [
+        ("gemini-4-neon", False),
+        ("gemini-4-carbon", False),
+        ("gemini-4-argon", False),
+        ("gemini-4-hydrogen", True),
+    ],
+)
+def test_gemini_4_user_and_tool_image_positions(model, tool_images):
+    p = provider(model=model)
+    request = tool_request()
+    request.messages.insert(0, Message(role="user", content=[image()]))
+    support = p.get_media_request_support_for_request(request=request, model=None)
+    assert support["positions"] == [{"message_index": 0, "role": "user"}] + (
+        [{"message_index": 2, "role": "tool"}] if tool_images else []
+    )
+
+    plan = p._build_request_plan(request)
+    assert plan.contents[0]["parts"] == [
+        {"inline_data": {"mime_type": "image/png", "data": PIXELS}}
+    ]
+    fr = plan.contents[2]["parts"][0]["function_response"]
+    assert ("parts" in fr) is tool_images
+    assert ("Image unavailable" in json.dumps(fr["response"])) is not tool_images
+
+
 @pytest.mark.parametrize("route", ["vertex", "proxy", "override", "injected", "alias"])
 def test_indexed_support_fails_closed(monkeypatch, route):
     p = provider()
