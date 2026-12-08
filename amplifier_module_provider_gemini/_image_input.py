@@ -44,6 +44,8 @@ TOOL_IMAGE_MODELS = frozenset(
         "gemini-3.1-pro-preview",
         "gemini-3.1-pro-preview-customtools",
         "gemini-3-flash-preview",
+        "gemini-4-neon",
+        "gemini-4-carbon",
         "gemini-4-hydrogen",
     }
 )
