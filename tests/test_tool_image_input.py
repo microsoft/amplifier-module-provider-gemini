@@ -26,6 +26,9 @@ from google.genai import types
 
 from amplifier_module_provider_gemini import GeminiProvider
 
+
+pytestmark = pytest.mark.usefixtures("offline_protocol_catalog")
+
 PIXELS = (
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8"
     "/x8AAwMCAO+jK1kAAAAASUVORK5CYII="

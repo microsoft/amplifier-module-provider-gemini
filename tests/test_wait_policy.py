@@ -10,6 +10,9 @@ from amplifier_module_provider_gemini import GeminiProvider
 from tests.test_streaming import FakeCoordinator, _chunk, _make_usage, _part
 
 
+pytestmark = pytest.mark.usefixtures("offline_protocol_catalog")
+
+
 def setup_call(streaming, config=None, failure=None):
     provider = GeminiProvider(
         api_key="test-key",

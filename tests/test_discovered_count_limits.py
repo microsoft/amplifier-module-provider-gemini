@@ -44,10 +44,23 @@ async def catalog(monkeypatch):
             if isinstance(reply, asyncio.Event):
                 reply.set()
                 await asyncio.Future()
+            if isinstance(reply, tuple):
+                started, release, reply = reply
+                started.set()
+                await release.wait()
+            if isinstance(reply, httpx.Response):
+                return reply
             return httpx.Response(200, json=reply)
         assert request.method == "POST"
-        assert request.url.path == f"/v1beta/models/{MODEL}:countTokens"
-        return httpx.Response(200, json={"totalTokens": 100})
+        if request.url.path == f"/v1beta/models/{MODEL}:countTokens":
+            return httpx.Response(200, json={"totalTokens": 100})
+        assert request.url.path == f"/v1beta/models/{MODEL}:generateContent"
+        return httpx.Response(200, json={
+            "candidates": [{"content": {"role": "model", "parts": [{"text": "offline"}]},
+                            "finishReason": "STOP"}],
+            "usageMetadata": {"promptTokenCount": 100, "candidatesTokenCount": 1,
+                              "totalTokenCount": 101},
+        })
 
     real_client = httpx.AsyncClient
     transport = httpx.MockTransport(receive)
@@ -79,7 +92,7 @@ async def catalog(monkeypatch):
 
     monkeypatch.setattr(httpx, "AsyncClient", client)
     provider = GeminiProvider(api_key="fixture-key", config={
-        "default_model": MODEL, "max_retries": 0,
+        "default_model": MODEL, "max_retries": 0, "use_streaming": False,
     }, coordinator=_RecordingCoordinator())
     try:
         yield provider, sent, replies
@@ -96,7 +109,9 @@ def request():
 @pytest.mark.asyncio
 async def test_new_model_uses_discovered_limits_for_count_and_same_generation_plan(catalog):
     provider, sent, _ = catalog
-    assert "request_budget" not in provider.get_info().capabilities
+    assert "request_budget" in provider.get_info().capabilities
+    assert "context_window" not in provider.get_info().defaults
+    assert provider._client is None
     result = await provider.request_budget(request(), context_estimate=400)
     assert result is not None
     assert result["input_limit_tokens"] == 3210
@@ -112,7 +127,8 @@ async def test_new_model_uses_discovered_limits_for_count_and_same_generation_pl
     assert provider.default_model == MODEL
     assert _unavailable_events(provider.coordinator) == []
     other = GeminiProvider(api_key="another-fixture-key", config={"default_model": MODEL})
-    assert "request_budget" not in other.get_info().capabilities
+    assert "request_budget" in other.get_info().capabilities
+    assert "context_window" not in other.get_info().defaults
     # Counting reuses this provider's discovery without another inventory call.
     assert await provider.request_budget(request(), context_estimate=400)
     assert [call.method for call in sent] == ["GET", "POST", "POST"]
@@ -173,9 +189,18 @@ async def test_failed_refresh_does_not_retain_previous_admission(catalog):
     with pytest.raises(LLMError):
         await provider.list_models(filters={})
     assert "request_budget" not in provider.get_info().capabilities
-    replies.append({"models": []})
-    assert await provider.request_budget(request(), context_estimate=400) is None
-    assert all(call.method == "GET" for call in sent)
+    assert "context_window" not in provider.get_info().defaults
+    # A failed snapshot is reused too: no repeated metadata requests per call.
+    for _ in range(3):
+        assert await provider.request_budget(request(), context_estimate=400) is None
+        with pytest.raises(LLMError):
+            await provider.complete(request())
+    assert [call.method for call in sent] == ["GET", "GET"]
+    replies.append({"models": [descriptor(inputTokenLimit=9876)]})
+    await provider.list_models(filters={})
+    result = await provider.request_budget(request(), context_estimate=400)
+    assert result["input_limit_tokens"] == 9876
+    assert [call.method for call in sent] == ["GET", "GET", "GET", "POST"]
 
 
 @pytest.mark.asyncio
@@ -236,3 +261,120 @@ async def test_effective_model_does_not_borrow_provider_default_limits(catalog):
     assert provider.default_model == "gemini-3.8-flash"
     assert provider._build_request_plan(request(), model=MODEL).config.max_output_tokens == 123
     assert json.loads(sent[-1].content)["generateContentRequest"]["model"] == "models/" + MODEL
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("first", ["generation", "count"])
+async def test_cold_then_repeated_generation_and_count_share_one_discovery(catalog, first):
+    provider, sent, _ = catalog
+    if first == "generation":
+        await provider.complete(request())
+    else:
+        assert await provider.request_budget(request(), context_estimate=400)
+    for _ in range(3):
+        assert await provider.request_budget(request(), context_estimate=400)
+        await provider.complete(request())
+    assert sum(call.method == "GET" for call in sent) == 1
+    for call in sent:
+        if call.method != "POST":
+            continue
+        body = json.loads(call.content)
+        if call.url.path.endswith(":countTokens"):
+            body = body["generateContentRequest"]
+        assert body["generationConfig"]["maxOutputTokens"] == 123
+    assert provider.default_model == MODEL
+
+
+@pytest.mark.asyncio
+async def test_concurrent_cold_generation_and_count_coalesce_discovery(catalog):
+    provider, sent, replies = catalog
+    started, release = asyncio.Event(), asyncio.Event()
+    replies[:] = [(started, release, {"models": [descriptor()]})]
+    first = asyncio.create_task(provider.complete(request()))
+    await asyncio.wait_for(started.wait(), timeout=1)
+    all_started = asyncio.Event()
+    callers = 0
+
+    async def count():
+        nonlocal callers
+        callers += 1
+        if callers == 4:
+            all_started.set()
+        return await provider.request_budget(request(), context_estimate=400)
+
+    others = [asyncio.create_task(count()) for _ in range(4)]
+    await asyncio.wait_for(all_started.wait(), timeout=1)
+    release.set()
+    responses = await asyncio.gather(first, *others)
+    assert all(result["input_limit_tokens"] == 3210 for result in responses[1:])
+    assert sum(call.method == "GET" for call in sent) == 1
+    assert sum(call.url.path.endswith(":generateContent") for call in sent) == 1
+    assert sum(call.url.path.endswith(":countTokens") for call in sent) == 4
+
+
+@pytest.mark.asyncio
+async def test_generation_limits_do_not_require_counting_capability(catalog):
+    provider, sent, replies = catalog
+    replies[:] = [{"models": [descriptor(supportedGenerationMethods=["generateContent"])]}]
+    await provider.complete(request())
+    assert provider.get_info().defaults["context_window"] == 3210
+    assert provider.get_info().defaults["max_output_tokens"] == 123
+    assert "request_budget" not in provider.get_info().capabilities
+    assert await provider.request_budget(request(), context_estimate=400) is None
+    assert [call.method for call in sent] == ["GET", "POST"]
+    assert json.loads(sent[-1].content)["generationConfig"]["maxOutputTokens"] == 123
+
+
+@pytest.mark.asyncio
+async def test_empty_inventory_does_not_invent_generation_limits(catalog):
+    provider, sent, replies = catalog
+    replies[:] = [{"models": []}]
+    await provider.complete(request())
+    await provider.complete(request())
+    assert [call.method for call in sent] == ["GET", "POST", "POST"]
+    assert "maxOutputTokens" not in json.loads(sent[-1].content)["generationConfig"]
+    assert "context_window" not in provider.get_info().defaults
+    assert "max_output_tokens" not in provider.get_info().defaults
+    assert provider.default_model == MODEL
+
+
+@pytest.mark.asyncio
+async def test_cold_generation_discovery_failure_retries_only_on_explicit_refresh(catalog):
+    from amplifier_core.llm_errors import LLMError
+
+    provider, sent, replies = catalog
+    replies[:] = [httpx.Response(503, json={"error": {"message": "offline failure"}})]
+    with pytest.raises(LLMError):
+        await provider.complete(request())
+    assert await provider.request_budget(request(), context_estimate=400) is None
+    with pytest.raises(LLMError):
+        await provider.complete(request())
+    assert [call.method for call in sent] == ["GET"]
+    replies.append({"models": [descriptor()]})
+    await provider.list_models(filters={})
+    await provider.complete(request())
+    assert [call.method for call in sent] == ["GET", "GET", "POST"]
+
+
+@pytest.mark.asyncio
+async def test_close_discards_the_old_client_catalog(catalog, monkeypatch):
+    provider, sent, _ = catalog
+    assert await provider.request_budget(request(), context_estimate=400)
+    await provider.close()
+    assert "context_window" not in provider.get_info().defaults
+    assert provider._model_metadata is None
+    # A new client may use another endpoint. Its first async operation must not
+    # reuse a previous client's limits or failure; the transport itself is closed.
+    discoveries = []
+
+    async def next_client_catalog():
+        discoveries.append(True)
+        return [{"id": MODEL, "context_window": 9876, "max_output_tokens": 456,
+                 "generation_methods": ["generateContent", "countTokens"]}]
+
+    monkeypatch.setattr(provider, "_fetch_discovery_models", next_client_catalog)
+    result = await provider.request_budget(request(), context_estimate=400)
+    assert result["input_limit_tokens"] == 9876
+    assert result["max_output_tokens"] == 456
+    assert discoveries == [True]
+    assert [call.method for call in sent] == ["GET", "POST", "POST"]

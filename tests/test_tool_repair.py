@@ -17,6 +17,11 @@ from amplifier_core.message_models import ChatRequest, Message, ToolCallBlock
 
 from amplifier_module_provider_gemini import GeminiProvider
 
+import pytest
+
+
+pytestmark = pytest.mark.usefixtures("offline_protocol_catalog")
+
 
 class FakeHooks:
     def __init__(self):

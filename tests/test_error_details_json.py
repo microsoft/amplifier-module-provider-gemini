@@ -26,6 +26,11 @@ from google.genai import errors as genai_errors
 
 from amplifier_module_provider_gemini import GeminiProvider
 
+import pytest
+
+
+pytestmark = pytest.mark.usefixtures("offline_protocol_catalog")
+
 
 class FakeHooks:
     def __init__(self):

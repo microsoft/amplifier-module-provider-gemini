@@ -32,6 +32,11 @@ from amplifier_core.message_models import ChatRequest, Message
 
 from amplifier_module_provider_gemini import GeminiProvider
 
+import pytest
+
+
+pytestmark = pytest.mark.usefixtures("offline_protocol_catalog")
+
 
 # ---------------------------------------------------------------------------
 # Shared helpers (mirrors test_llm_response_ordering.py style)

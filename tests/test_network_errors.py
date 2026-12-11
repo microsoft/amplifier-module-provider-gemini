@@ -18,6 +18,9 @@ from google.genai import types
 from amplifier_module_provider_gemini import GeminiProvider
 
 
+pytestmark = pytest.mark.usefixtures("offline_protocol_catalog")
+
+
 @pytest.fixture(autouse=True)
 def local_only_sockets(monkeypatch):
     connect = socket.socket.connect

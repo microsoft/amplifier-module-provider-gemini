@@ -10,6 +10,9 @@ from amplifier_core.message_models import ChatRequest, Message
 from amplifier_module_provider_gemini import GeminiProvider
 
 
+pytestmark = pytest.mark.usefixtures("offline_protocol_catalog")
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize('stream', [False, True])
 async def test_tool_response_metadata_is_json_safe_and_signature_round_trips(stream):

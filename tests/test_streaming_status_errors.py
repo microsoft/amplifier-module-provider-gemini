@@ -15,6 +15,9 @@ from google.genai import errors as sdk_errors, types
 from amplifier_module_provider_gemini import GeminiProvider
 
 
+pytestmark = pytest.mark.usefixtures("offline_protocol_catalog")
+
+
 @asynccontextmanager
 async def endpoint(case):
     tasks, sends = set(), []
