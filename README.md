@@ -729,9 +729,25 @@ A failing subscriber cannot turn a count into a product failure; with no hooks
 channel at all the same reason is logged as a warning instead.
 
 The counter uses the response's `totalTokens` as the input measurement. It does
-not add `cachedContentTokenCount` a second time, does not estimate output, and
-does not increase the documented raw input limit when a caller lowers
-`max_output_tokens`. A missing/malformed response, HTTP failure, or request
+not add `cachedContentTokenCount` a second time or estimate output. For the
+2.5/3.x models, lowering `max_output_tokens` does not increase the separate raw
+input limit.
+
+The exact `gemini-4-neon` ID is also eligible on that canonical route.
+[Neon's documented limit](https://aistudio.google.com/docs/models/gemini-4-neon.md)
+is **1,048,576 shared input + thinking + output tokens**, not 1M input plus output.
+Its admission limit is therefore `1_048_576 - planned max_output_tokens`:
+983,040 input tokens with the normal 65,536 output cap. The reservation follows
+the final merged generation configuration, including explicit output overrides;
+thinking is already part of that output allowance. An output reservation leaving
+no input space is unavailable, not a zero-token admission. The published
+`context_window` remains the total window, and unknown/suffixed Gemini 4 IDs do
+not inherit native-count eligibility from this row. Older model alias behavior
+is unchanged. This enables the existing complete-request counter; it does not
+claim account entitlement, qualify long-decode continuation, or enable explicit
+caching (which Neon does not support).
+
+A missing/malformed response, HTTP failure, or request
 that cannot be publicly serialized returns no budget decision rather than a
 partial native count. This includes the Developer-unsupported or
 transformer-specific `labels`, routing/model-selection, response-schema,

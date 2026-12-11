@@ -2522,10 +2522,15 @@ class GeminiProvider:
             await self._report_request_budget_unavailable(reason, plan.model)
             return None
         max_output_tokens = getattr(plan.config, "max_output_tokens", None)
+        limits = get_limits(plan.model)
         if (
             isinstance(max_output_tokens, bool)
             or not isinstance(max_output_tokens, int)
             or max_output_tokens <= 0
+            or (
+                limits.shared_context_window
+                and max_output_tokens >= limits.context_window
+            )
         ):
             await self._report_request_budget_unavailable(
                 _BUDGET_UNAVAILABLE_INVALID_OUTPUT_LIMIT, plan.model
@@ -2542,7 +2547,13 @@ class GeminiProvider:
             )
             return None
 
-        input_limit = get_limits(plan.model).context_window
+        # Gemini 4 Neon shares input, thinking and output in one window.
+        # Reserve the final merged cap actually sent to the SDK (including
+        # request/extra overrides). Older models retain separate input limits.
+        # Thinking is included in this output cap; do not reserve it twice.
+        input_limit = limits.context_window
+        if limits.shared_context_window:
+            input_limit -= max_output_tokens
         if count <= input_limit:
             target = context_estimate
         elif context_estimate <= 0:

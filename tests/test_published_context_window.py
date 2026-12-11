@@ -29,6 +29,8 @@ from amplifier_module_provider_gemini import GeminiProvider
 from amplifier_module_provider_gemini._capabilities import (
     DEFAULT_LIMITS,
     get_limits,
+    has_exact_model_limits,
+    has_known_limits,
 )
 
 #: Every current Gemini text model, verified 2026-09-15 against
@@ -89,6 +91,22 @@ def test_limits_follow_the_configured_model():
     limits = get_limits("gemini-2.5-flash-lite")
     assert defaults["context_window"] == limits.context_window
     assert defaults["max_output_tokens"] == limits.max_output_tokens
+
+
+def test_neon_publishes_total_shared_window_and_default_output_without_io():
+    provider = _provider(default_model="gemini-4-neon")
+    info = provider.get_info()
+    assert info.defaults["context_window"] == 1_048_576
+    assert info.defaults["max_output_tokens"] == 65_536
+    assert provider.max_tokens == 65_536
+    assert get_limits("gemini-4-neon").shared_context_window is True
+    assert has_exact_model_limits("gemini-4-neon")
+    assert has_known_limits("gemini-4-neon")
+    assert not has_known_limits("gemini-4-neon-preview")
+    assert get_limits("gemini-3.7-flash").shared_context_window is False
+    assert has_known_limits("gemini-3.7-flash-preview-09-2026")
+    assert "request_budget:provider_count" in info.capabilities
+    assert provider._client is None
 
 
 # ---------------------------------------------------------------------------

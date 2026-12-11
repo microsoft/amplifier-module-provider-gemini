@@ -20,11 +20,13 @@ Sources:
   https://ai.google.dev/gemini-api/docs/models/<id>   ("Token limits" block)
   https://ai.google.dev/gemini-api/docs/deprecations
 
-Every current Gemini text model reports the SAME limits -- 1,048,576 input /
-65,536 output -- so the table below is uniform today. It is still written out
-per model rather than collapsed to a constant, because that uniformity is an
-observation about this moment, not a property of the API, and the next model
-that breaks it should break one row rather than the rule.
+The 2.5/3.x entries have separate 1,048,576 input / 65,536 output limits.
+Gemini 4 Neon instead shares 1,048,576 tokens across input, thinking and output,
+with a default 65,536 output cap. Its native admission limit must reserve the
+actual planned output within that window, not add output to a 1M input limit.
+Neon source checked 2026-12-11:
+  https://aistudio.google.com/docs/models/gemini-4-neon.md
+  https://aistudio.google.com/docs/long-decode.md?generate-content=true
 
 `list_models(filters={})` remains the live source of truth and is not replaced by this
 table: it reports whatever the API says for every model on the account,
@@ -52,6 +54,7 @@ class ModelLimits:
 
     context_window: int
     max_output_tokens: int
+    shared_context_window: bool = False
 
 
 #: What an unrecognized model id gets.
@@ -66,6 +69,9 @@ DEFAULT_LIMITS = ModelLimits(context_window=1_048_576, max_output_tokens=65_536)
 
 
 _LIMITS: dict[str, ModelLimits] = {
+    # Exact documented ID only for native counting; no inferred 4.x aliases.
+    # Output is the normal default, not a claim of qualified long-decode hops.
+    "gemini-4-neon": ModelLimits(1_048_576, 65_536, shared_context_window=True),
     # Gemini 3.x -- current generation
     "gemini-3.8-flash": ModelLimits(1_048_576, 65_536),
     "gemini-3.7-flash": ModelLimits(1_048_576, 65_536),
@@ -100,7 +106,14 @@ def get_limits(model_id: str) -> ModelLimits:
 
 
 def has_known_limits(model_id: str) -> bool:
-    """Whether a model has a documented exact/prefix token-limit entry."""
+    """Whether native admission has a documented limit for this model.
+
+    Preserve historical 2.5/3.x prefix aliases. New Gemini 4 IDs require an
+    exact entry: a shared name prefix alone does not establish their limits.
+    ``get_limits`` retains its metadata fallback, which never grants counting.
+    """
+    if model_id.startswith("gemini-4-"):
+        return has_exact_model_limits(model_id)
     return model_id in _LIMITS or any(model_id.startswith(known) for known in _LIMITS)
 
 

@@ -342,8 +342,241 @@ async def test_request_budget_posts_full_request_and_keeps_input_limit_raw(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [False, True], ids=["nonstream", "stream"])
+async def test_neon_native_count_matches_complete_sdk_request(
+    monkeypatch: pytest.MonkeyPatch, streaming: bool
+) -> None:
+    """Exercise actual count and SDK sends, not just the projection helper."""
+    from google import genai
+    from google.genai import types
+
+    counted: list[dict[str, Any]] = []
+    generated: list[dict[str, Any]] = []
+    response = {
+        "candidates": [
+            {
+                "content": {"role": "model", "parts": [{"text": "OK"}]},
+                "finishReason": "STOP",
+            }
+        ],
+        "usageMetadata": {
+            "promptTokenCount": 100,
+            "candidatesTokenCount": 1,
+            "totalTokenCount": 101,
+        },
+    }
+
+    def receive(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        if request.url.path.endswith(":countTokens"):
+            assert request.url.path == "/v1beta/models/gemini-4-neon:countTokens"
+            counted.append(body["generateContentRequest"])
+            return httpx.Response(200, json={"totalTokens": 100})
+        assert request.url.path == (
+            "/v1beta/models/gemini-4-neon:"
+            + ("streamGenerateContent" if streaming else "generateContent")
+        )
+        generated.append(body)
+        if streaming:
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                content=f"data: {json.dumps(response)}\n\n",
+            )
+        return httpx.Response(200, json=response)
+
+    provider = GeminiProvider(
+        api_key="test-key",
+        config={
+            "default_model": "gemini-4-neon",
+            "use_streaming": streaming,
+            "max_retries": 0,
+            "extra_request_params": {
+                "tool_config": {"function_calling_config": {"mode": "AUTO"}},
+                "top_p": 0.5,
+            },
+        },
+    )
+    coordinator = _RecordingCoordinator()
+    provider.coordinator = coordinator  # type: ignore[assignment]
+    assert "request_budget:provider_count" in provider.get_info().capabilities
+    assert provider._client is None
+    client = genai.Client(
+        api_key="test-key",
+        http_options=types.HttpOptions(
+            async_client_args={"transport": httpx.MockTransport(receive)},
+        ),
+    )
+    provider._client = client
+    # Explicit controlled route witness, not permission for arbitrary injection.
+    provider._count_route_client = client
+    provider._client_uses_canonical_developer_route = True
+    _count_transport(monkeypatch, receive)
+    request = _request()
+    before = request.model_dump()
+    try:
+        decision = await provider.request_budget(request, context_estimate=400)
+        assert decision is not None
+        assert decision["measurement"]["kind"] == "provider_count"
+        assert decision["estimated_input_tokens"] == 100
+        assert decision["input_limit_tokens"] == 1_048_576 - 321
+        assert len(counted) == 1 and generated == []
+        assert request.model_dump() == before
+        await provider.complete(request)
+        assert len(generated) == 1
+        body = counted[0]
+        assert body.pop("model") == "models/gemini-4-neon"
+        assert body["systemInstruction"]["parts"] == [{"text": "System instructions"}]
+        assert body["tools"][0]["functionDeclarations"][0]["name"] == "lookup"
+        assert body["contents"][0]["parts"][0]["text"] == (
+            "<context_file>\nDeveloper instructions\n</context_file>"
+        )
+        assert body["contents"][-1]["parts"][0]["functionResponse"]["name"] == "lookup"
+        assert body["generationConfig"]["maxOutputTokens"] == 321
+        # Normalize only the documented native image MIME alias, not user JSON.
+        for content in generated[0]["contents"]:
+            for part in content.get("parts", []):
+                media = part.get("inlineData")
+                if isinstance(media, dict) and "mime_type" in media:
+                    media["mimeType"] = media.pop("mime_type")
+        assert body == generated[0]
+        assert request.model_dump() == before
+        assert _unavailable_events(coordinator) == []
+    finally:
+        await client.aio.aclose()
+        client.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("offset", [-1, 0, 1], ids=["below", "at", "above"])
+@pytest.mark.parametrize(
+    ("config", "request_output", "options", "reserved"),
+    [
+        ({}, None, {}, 65_536),
+        ({"max_output_tokens": 8192}, None, {}, 8192),
+        ({"max_output_tokens": 8192}, 321, {}, 321),
+        ({}, None, {"max_tokens": 4096}, 4096),
+        ({"extra_request_params": {"max_output_tokens": 16384}}, 321, {}, 16384),
+        ({"max_output_tokens": 262_144}, None, {}, 262_144),
+    ],
+    ids=["default", "config", "request", "options", "extra-wins", "explicit-long-cap"],
+)
+async def test_neon_shared_window_reserves_actual_planned_output(
+    monkeypatch: pytest.MonkeyPatch,
+    config: dict[str, Any],
+    request_output: int | None,
+    options: dict[str, Any],
+    reserved: int,
+    offset: int,
+) -> None:
+    input_limit = 1_048_576 - reserved
+    sent: list[dict[str, Any]] = []
+
+    def receive(request: httpx.Request) -> httpx.Response:
+        sent.append(json.loads(request.content)["generateContentRequest"])
+        return httpx.Response(
+            200, json={"totalTokens": input_limit + offset, "cachedContentTokenCount": 50}
+        )
+
+    _count_transport(monkeypatch, receive)
+    provider = GeminiProvider(
+        api_key="test-key", config={"default_model": "gemini-4-neon", **config}
+    )
+    request = ChatRequest(
+        messages=[Message(role="user", content="Count the complete request.")],
+        max_output_tokens=request_output,
+    )
+    decision = await provider.request_budget(
+        request, context_estimate=1_000_000, request_options=options
+    )
+    assert decision is not None
+    assert decision["input_limit_tokens"] == input_limit
+    assert decision["max_output_tokens"] == reserved
+    assert decision["estimated_input_tokens"] == input_limit + offset
+    assert decision["measurement"]["input_tokens"] == input_limit + offset
+    if offset <= 0:
+        assert decision["context_token_budget"] == 1_000_000
+    else:
+        assert 0 < decision["context_token_budget"] < 1_000_000
+    assert len(sent) == 1
+    assert sent[0]["generationConfig"]["maxOutputTokens"] == reserved
+    assert provider._client is None
+
+
+@pytest.mark.asyncio
+async def test_neon_request_model_override_uses_shared_not_default_model_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _count_transport(monkeypatch, _ok_count)
+    provider = GeminiProvider(
+        api_key="test-key", config={"default_model": "gemini-3.7-flash"}
+    )
+    request = ChatRequest(
+        messages=[Message(role="user", content="Hi")], max_output_tokens=321
+    )
+    decision = await provider.request_budget(
+        request, context_estimate=400, request_options={"model": "gemini-4-neon"}
+    )
+    assert decision is not None
+    assert decision["input_limit_tokens"] == 1_048_255
+    # Switching back must preserve the legacy separate input limit.
+    legacy = await provider.request_budget(request, context_estimate=400)
+    assert legacy is not None
+    assert legacy["input_limit_tokens"] == 1_048_576
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("output", [1_048_576, 1_048_577])
+async def test_neon_output_consuming_entire_window_is_unavailable(
+    monkeypatch: pytest.MonkeyPatch, output: int
+) -> None:
+    _refuse_count(monkeypatch, "impossible output reservation must not count")
+    provider = GeminiProvider(
+        api_key="test-key",
+        config={"default_model": "gemini-4-neon", "max_output_tokens": output},
+    )
+    coordinator = _RecordingCoordinator()
+    provider.coordinator = coordinator  # type: ignore[assignment]
+    assert (
+        await provider.request_budget(
+            ChatRequest(messages=[Message(role="user", content="Hi")]),
+            context_estimate=400,
+        )
+        is None
+    )
+    assert _unavailable_events(coordinator)[0]["reason"] == "invalid_output_limit"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "model",
+    [
+        "gemini-4-neon-preview",
+        "gemini-4-neon-2026-11",
+        "gemini-4-neon-other",
+        "gemini-4-unknown",
+    ],
+)
+async def test_neon_does_not_grant_unknown_alias_counting(
+    monkeypatch: pytest.MonkeyPatch, model: str
+) -> None:
+    _refuse_count(monkeypatch, "unverified model must not count")
+    provider = GeminiProvider(api_key="test-key", config={"default_model": model})
+    assert "request_budget:provider_count" not in provider.get_info().capabilities
+    assert (
+        await provider.request_budget(
+            ChatRequest(messages=[Message(role="user", content="Hi")]),
+            context_estimate=400,
+        )
+        is None
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model", ["gemini-3.7-flash", "gemini-4-neon"])
 async def test_request_budget_returns_unavailable_for_malformed_count(
     monkeypatch: pytest.MonkeyPatch,
+    model: str,
 ) -> None:
     real_client = httpx.AsyncClient
 
@@ -355,7 +588,8 @@ async def test_request_budget_returns_unavailable_for_malformed_count(
 
     monkeypatch.setattr(httpx, "AsyncClient", client_factory)
 
-    assert await _provider().request_budget(_request(), context_estimate=400) is None
+    provider = GeminiProvider(api_key="test-key", config={"default_model": model})
+    assert await provider.request_budget(_request(), context_estimate=400) is None
 
 
 @pytest.mark.asyncio
@@ -720,6 +954,7 @@ def _budget_provider() -> tuple[GeminiProvider, Any]:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("model", ["gemini-3.7-flash", "gemini-4-neon"])
 @pytest.mark.parametrize("with_image", [False, True], ids=["text-only", "image"])
 @pytest.mark.parametrize(
     ("extra_request_params", "counting_available"),
@@ -750,6 +985,7 @@ async def test_http_options_gate_count_advertisement_and_dispatch_for_all_reques
     with_image: bool,
     extra_request_params: dict[str, Any],
     counting_available: bool,
+    model: str,
 ) -> None:
     """A fixed REST counter cannot qualify arbitrary SDK transport overrides."""
     for name in (
@@ -768,7 +1004,7 @@ async def test_http_options_gate_count_advertisement_and_dispatch_for_all_reques
     provider = GeminiProvider(
         api_key="test-key",
         config={
-            "default_model": "gemini-3.7-flash",
+            "default_model": model,
             "extra_request_params": extra_request_params,
         },
     )
@@ -803,11 +1039,11 @@ async def test_http_options_gate_count_advertisement_and_dispatch_for_all_reques
         }
         assert sent[0].url == (
             "https://generativelanguage.googleapis.com/v1beta/models/"
-            "gemini-3.7-flash:countTokens"
+            f"{model}:countTokens"
         )
         assert sent[0].headers["x-goog-api-key"] == "test-key"
         body = json.loads(sent[0].content)["generateContentRequest"]
-        assert body["model"] == "models/gemini-3.7-flash"
+        assert body["model"] == f"models/{model}"
         if with_image:
             assert (
                 body["contents"][1]["parts"][1]["inlineData"]["mimeType"] == "image/png"
@@ -823,7 +1059,7 @@ async def test_http_options_gate_count_advertisement_and_dispatch_for_all_reques
             {
                 "provider": "gemini",
                 "method": "developer.countTokens",
-                "model": "gemini-3.7-flash",
+                "model": model,
                 "reason": "unsupported_route",
             }
         ]
