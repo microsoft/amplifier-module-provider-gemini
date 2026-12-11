@@ -33,6 +33,9 @@ from amplifier_module_provider_gemini import GeminiProvider
 from amplifier_module_provider_gemini import mount
 
 
+pytestmark = pytest.mark.usefixtures("offline_protocol_catalog")
+
+
 class _FakeHooks:
     """Minimal hooks registry that records every event name subscribed to."""
 

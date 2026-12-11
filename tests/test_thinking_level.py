@@ -30,6 +30,9 @@ from amplifier_module_provider_gemini import _clamp_thinking_level
 from amplifier_module_provider_gemini import _supported_thinking_levels
 
 
+pytestmark = pytest.mark.usefixtures("offline_protocol_catalog")
+
+
 class FakeHooks:
     def __init__(self):
         self.events: list[tuple[str, dict]] = []

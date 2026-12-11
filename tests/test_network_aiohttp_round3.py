@@ -14,6 +14,9 @@ from google.genai import types
 
 from amplifier_module_provider_gemini import GeminiProvider
 
+
+pytestmark = pytest.mark.usefixtures("offline_protocol_catalog")
+
 spec = importlib.util.spec_from_file_location("gemini_matrix3", Path(__file__).with_name("test_network_errors.py"))
 matrix = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(matrix)

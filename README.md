@@ -125,35 +125,24 @@ For more control over configuration or to compose with other capabilities, use a
    bundle:
      name: gemini-dev
      version: 1.0.0
-     description: Gemini provider with full 1M context
+     description: Gemini provider with discovered model limits
 
    includes:
      - bundle: foundation
-
-   session:
-     context:
-       config:
-         max_tokens: 1048576  # Full 1M input context
 
    providers:
      - module: provider-gemini
        source: git+https://github.com/microsoft/amplifier-module-provider-gemini@main
        config:
          default_model: gemini-3.8-flash
-         max_output_tokens: 65536  # Full 65K output capacity
          temperature: 0.7
          priority: 50  # Lower number = higher priority (beats default 100)
    ---
 
    # Gemini Development Bundle
 
-   This bundle configures Gemini with full context windows and includes foundation capabilities.
-
-   ## Available Models
-
-   - **Gemini 3.8 Flash** - `gemini-3.8-flash` - Default Flash model; explicit pins remain unchanged
-   - **Gemini 3.5 Flash / Flash-Lite** - `gemini-3.5-flash` / `gemini-3.5-flash-lite` - Legacy Flash generation
-   - **Gemini 2.5 Flash / Flash-Lite / Pro** - `gemini-2.5-flash` / `gemini-2.5-flash-lite` / `gemini-2.5-pro` - Two generations back; still served
+   This bundle uses the selected model's discovered limits and includes foundation capabilities.
+   Run `amplifier provider models gemini` to inspect the models your connection reports.
    ```
 
 3. **Use it**:
@@ -164,7 +153,8 @@ For more control over configuration or to compose with other capabilities, use a
 ## Prerequisites
 
 Offline provider contracts run without real credentials: scoped fixtures mount
-with a nonfunctional key and mock only the SDK async model pager. Run
+with a nonfunctional key. Discovery tests replace the SDK HTTP transport;
+generation protocol tests explicitly supply synthetic discovery records. Run
 `uv run pytest -q -m "not live"` for all offline checks.
 
 - **Python 3.11+**
@@ -182,7 +172,7 @@ powershell -c "irm https://astral.sh/uv/install.ps1 | iex"
 
 ## Purpose
 
-Provides access to Google's Gemini models as an LLM provider for Amplifier with 1M token context windows and extended thinking capabilities.
+Provides access to Google's Gemini models as an LLM provider for Amplifier, with API-discovered token limits and extended thinking controls.
 
 ## Contract
 
@@ -222,11 +212,11 @@ When not configured, the defaults are:
   within each resource scope, plus a preview/experimental version only when
   strictly newer than that tier's stable version (or when no stable exists).
   Prefer an alias within the same version/channel, otherwise the newest dated
-  or numbered snapshot. Do not rank tiers against each other. This policy also
-  retains `gemini-4-argon`, `gemini-4-carbon`, `gemini-4-hydrogen`, and
-  `gemini-4-neon` when the bound API returns those IDs with a chat generation
-  method. These IDs are not ranked against numeric tiers. Other unknown
-  families, suffixes and unversioned `latest` aliases are omitted.
+  or numbered snapshot. Do not rank tiers against each other. Untiered and
+  unfamiliar IDs are retained when the bound API advertises a chat generation
+  method; there is no maintained model-ID allowlist. They are not ranked
+  against numeric tiers. `chat_only` remains a separate filter, so setting
+  only `latest_per_tier` can retain discovered image-generation models too.
 
 Every explicit mapping **replaces**, rather than merges, the defaults:
 
@@ -254,6 +244,27 @@ are not guessed: `thinking: true` supplies `thinking`, and a reported
 does not establish tools, vision or JSON mode. Listing `defaults` is empty.
 There is no fabricated Pro ID or static fallback.
 
+The first asynchronous count or generation call loads the same complete
+catalogue into this provider instance. Later count and generation calls reuse
+that snapshot; concurrent cold calls share one discovery. Each explicit
+`list_models()` call refreshes it. A failed refresh discards old limits and
+retains the typed failure until another explicit listing retries discovery.
+There is no process-wide or disk cache, background refresh, or expiry timer.
+
+Synchronous `get_info()` does no network work. Before discovery it reports no
+invented context window or model output limit; an explicitly configured output
+setting is still available. Eligible cold Developer instances advertise the
+budgeting method so callers can reach its asynchronous discovery step. After
+discovery, the exact selected model's positive input/output limits supply both
+provider metadata and the generation plan. Unknown IDs, suffixes and incomplete
+records never borrow another model's limits. Counting additionally requires
+the model's reported counting and chat-generation methods.
+
+Thinking-parameter translation, qualified image transports/input positions,
+and price reporting remain separate protocol or reporting rules. Their tables
+do not establish model availability or token limits; catalogue visibility does
+not establish image-generation entitlement.
+
 All filtering is local, after complete validation. The locked `google-genai`
 2.30.1 SDK exposes a filter string, but neither a common Developer/Vertex filter
 grammar nor an equivalent latest-tier/alias/glob policy is established. No
@@ -278,30 +289,9 @@ returns `gemini-2.5-pro`, Flash 3.7/3.8, `gemini-3.5-flash-lite`,
 Pro, Flash 3.8, Flash-Lite 3.5 and Flash 3.9 preview. If no Pro is returned,
 none is added.
 
-**Current support**: Text generation, tool calling, and thinking. Multimodal capabilities (images, video, audio) are not yet implemented.
-
-Model availability and naming change frequently -- this list reflects what was verified live against `list_models()` on 2026-08-29. Always prefer `amplifier provider models gemini` (or your account's actual `list_models()` result) over this table for what your key can currently use.
-
-### Gemini 3.x (Current generation)
-
-- `gemini-3.8-flash` - **Default model for this provider.** Selected from the October 2026 catalog refresh; explicit pins remain unchanged. Supported thinking levels follow the provider's model-specific capability rules.
-- `gemini-3.7-flash` - Previous default. Uses `thinking_level` (low/medium/high -- no `minimal`, verified in August).
-- `gemini-3.5-flash` / `gemini-3.5-flash-lite` - Documented by Google as **legacy** relative to 3.7. Uses `thinking_level` (full minimal/low/medium/high range).
-- Other `gemini-3.*` preview/dated ids (e.g. `gemini-3.1-flash-lite-preview`, `gemini-3-pro-image-preview`) come and go -- this provider assumes any `gemini-3.*` id supports `thinking_level` with the full range unless proven otherwise by a live 400.
-
-### Gemini 2.5 (Two generations back; still served)
-
-- `gemini-2.5-flash` - Best price-performance for large-scale processing (1M context, 65K max output)
-- `gemini-2.5-pro` - State-of-the-art thinking model for complex reasoning (1M context, 65K max output)
-- `gemini-2.5-flash-lite` - Fastest model optimized for cost-efficiency (1M context, 65K max output)
-
-**Verified live (2026-08-29): these three REJECT `thinking_level` outright** ("Thinking level is not supported for this model") -- this provider automatically falls back to the legacy `thinking_budget` control for them. See [Thinking/Reasoning](#thinkingreasoning) below.
-
-### Gemini 2.0
-
-Shut down by Google -- no longer served. Do not configure `gemini-2.0-flash` / `gemini-2.0-flash-lite` as your model.
-
-**Note**: Image/video/audio models not listed as the provider doesn't support multimodal capabilities yet.
+Use `amplifier provider models gemini`, or `await provider.list_models(filters={})`,
+for the current connection's complete inventory. The configured default remains
+`gemini-3.8-flash`; discovery does not rewrite an explicit model selection.
 
 ## Configuration
 
@@ -311,7 +301,6 @@ module = "provider-gemini"
 name = "gemini"
 config = {
     default_model = "gemini-3.8-flash",
-    max_output_tokens = 65536,
     temperature = 0.7,
 }
 ```
@@ -325,7 +314,7 @@ Every key below corresponds either to a real parameter in Google's `google.genai
 | `api_key` | string | env: `GOOGLE_API_KEY` or `GEMINI_API_KEY` | Amplifier-only | Google AI API key. Env vars match the official SDK's own resolution (`GOOGLE_API_KEY` wins if both are set). |
 | `default_model` | string | `gemini-3.8-flash` | Amplifier-only | Default model to use when a request doesn't override it. |
 | `model_filters` | mapping | See [model listing](#fresh-model-listing-and-recommendations) | Amplifier-only | Frozen recommendation policy; explicit `list_models(filters=...)` replaces it. `{}` means unfiltered. Does not restrict inference. |
-| `max_output_tokens` | int | model default (65,536 for every current model) | API: `max_output_tokens` | Maximum output tokens. **Renamed from `max_tokens`** to match Google's own parameter name -- `max_tokens` still works as a deprecated alias (one-shot warning; `max_output_tokens` always wins if both are set). |
+| `max_output_tokens` | int | exact model's discovered output limit; omitted when unknown | API: `max_output_tokens` | Optional output limit; an explicit setting is preserved. **Renamed from `max_tokens`** to match Google's own parameter name -- `max_tokens` still works as a deprecated alias (one-shot warning; `max_output_tokens` always wins if both are set). Invalid configured values warn and leave the default to discovery. |
 | `max_tokens` | int | -- | *(deprecated alias)* | Old name for `max_output_tokens`. Prefer the new name in new configs. |
 | `temperature` | float | 0.7 | API: `temperature` | Sampling temperature (0.0-2.0 per Google's docs; this provider does not clamp the range itself). |
 | `timeout` | float or null | null | Provider and SDK | Optional API call / stream idle timeout in seconds; default waits for completion. |
@@ -396,7 +385,7 @@ default_model = "gemini-3.8-flash"
 
 ## Example Bundle Configurations
 
-For advanced configuration, add Gemini to any bundle. These examples show the YAML configuration section (the frontmatter between `---` markers in your bundle.md file):
+For advanced configuration, add Gemini to any bundle. These examples show the YAML configuration section (the frontmatter between `---` markers in your bundle.md file). Choose a model reported by your connection; omitting fixed token limits lets discovery supply them.
 
 **Basic Configuration**:
 ```yaml
@@ -405,29 +394,23 @@ providers:
     source: git+https://github.com/microsoft/amplifier-module-provider-gemini@main
     config:
       default_model: gemini-3.8-flash
-      max_output_tokens: 65536  # Use full 65K output capacity
       temperature: 0.7
       priority: 50  # IMPORTANT: Lower number = higher priority (beats default 100)
 ```
 
-**Balanced** (1M context, cost-effective):
+**Configured model**:
 ```yaml
 providers:
   - module: provider-gemini
     source: git+https://github.com/microsoft/amplifier-module-provider-gemini@main
     config:
       default_model: gemini-3.8-flash
-      max_output_tokens: 65536  # Full 65K output capacity
       priority: 50  # Lower number = higher priority
 ```
 
-**Thinking** (complex reasoning with full 1M context):
+**Thinking** (display reasoning output):
 ```yaml
 session:
-  context:
-    config:
-      max_tokens: 1048576  # Full 1M input context
-
   orchestrator:
     module: loop-streaming
     source: git+https://github.com/microsoft/amplifier-module-loop-streaming@main
@@ -439,19 +422,17 @@ providers:
     source: git+https://github.com/microsoft/amplifier-module-provider-gemini@main
     config:
       default_model: gemini-3.8-flash
-      max_output_tokens: 65536  # Full 65K output capacity
       temperature: 1.0
       priority: 50  # Lower number = higher priority
 ```
 
-**Fast** (simple queries, low cost):
+**Explicit model pin**:
 ```yaml
 providers:
   - module: provider-gemini
     source: git+https://github.com/microsoft/amplifier-module-provider-gemini@main
     config:
       default_model: gemini-3.5-flash-lite
-      max_output_tokens: 65536  # Full 65K output capacity
       temperature: 0.5
       priority: 50  # Lower number = higher priority
 ```
@@ -464,7 +445,7 @@ providers:
 - **Tool/Function Calling** - OpenAPI schema format
 - **Extended Thinking** - Reasoning via `thinking_level` (current models) or `thinking_budget` (legacy models)
 - **Streaming Support** - Incremental response generation
-- **1M Token Context** - Process extremely large inputs (Flash models)
+- **Discovered Token Limits** - Use the selected model's API-reported input and output limits
 - **Message Validation** - Defense-in-depth error checking
 
 ### Thinking/Reasoning
@@ -701,23 +682,27 @@ Verified live: `thinking_budget=0` on `gemini-3.7-flash` still produced thinking
 
 ### Native preflight counting is Gemini Developer API-only
 
-For a configured `gemini-*` Developer API model with known limits, `request_budget()` can call
+For a configured `gemini-*` Developer API model with discovered limits, `request_budget()` can call
 `POST /v1beta/models/{model}:countTokens` with the documented nested
 `generateContentRequest` body. It uses the same provider-owned request plan as
 generation and includes converted system/developer messages, inline images,
 thought signatures, function declarations/results, `toolConfig`,
 `safetySettings`, `generationConfig`, and `cachedContent`.
 
-Documented models retain their existing limits. A newer model uses the exact
-record returned by the same API discovery owner as `list_models`: positive
+Every model uses its exact record returned by the same API discovery owner as
+`list_models`: positive
 `inputTokenLimit` and `outputTokenLimit`, plus `countTokens` and chat generation
-in `supportedGenerationMethods`. Discovery runs once on the provider instance
-when needed; ordinary model listing refreshes the snapshot after all pages
-validate, and a failed refresh clears it. No separate disk cache or expiry is
-used. Unknown or incomplete metadata never borrows another model's limits.
-For a discovered model, both counting and generation use its output limit as
-the default; an explicit output setting remains unchanged. Synchronous
-`get_info()` does not advertise counting for an undiscovered model.
+in `supportedGenerationMethods`. A cold count or generation loads one shared
+provider-instance snapshot. Subsequent calls reuse it; ordinary model listing
+refreshes it only after all pages validate. A failed discovery invalidates old
+metadata and is retained until another explicit listing retries it, avoiding
+repeated failed inventory calls. Unknown or incomplete metadata never borrows
+another model's limits. Both counting and generation use the exact discovered
+output limit as their default; an explicit output setting remains unchanged.
+Generation limits do not require `countTokens` support. Cold synchronous
+`get_info()` exposes the budgeting method on an eligible Developer route
+without inventing limits or constructing a client; after discovery, counting
+advertisement also requires the reported methods and positive limits.
 
 The nested `generateContentRequest` carries its own REQUIRED `model` field
 (`models/<selected model>`), per the REST `CountTokensRequest` contract. It is
@@ -726,31 +711,28 @@ so the URL and the counted body can never name different models.
 
 When `request_budget()` returns no decision, it also makes a best-effort
 `provider:request_budget_unavailable` observability event carrying
-`provider`, `method`, an optional selected `model`, a fixed `reason` code, and an
+`provider`, `method`, a fixed `reason` code, and an
 integer `http_status` when one exists. The reason codes are
 `unsupported_model`, `unsupported_route`, `request_plan_unavailable`,
 `request_projection_unavailable`, `invalid_output_limit`, `http_error`,
 `invalid_response`, and `model_metadata_unavailable`. The last code identifies a
 failed discovery, not a malformed count response. Exactly one event is emitted
 per failed budget call, and a successful count emits none. Nothing else travels
-with it: no exception text,
-response body, request body, URL, credential, or environment value, and a
-model ID is included only when it exactly matches a documented ID in the
-provider's limit table. Unknown strings, URLs, suffixed aliases and non-string
-values are omitted rather than coerced; limit lookup behavior is unchanged.
+with it: no model ID, exception text, response body, request body, URL,
+credential, or environment value.
 A failing subscriber cannot turn a count into a product failure; with no hooks
 channel at all the same reason is logged as a warning instead.
 
 The counter uses the response's `totalTokens` as the input measurement. It does
 not add `cachedContentTokenCount` a second time, does not estimate output, and
-does not increase the documented raw input limit when a caller lowers
+does not increase the discovered raw input limit when a caller lowers
 `max_output_tokens`. A missing/malformed response, HTTP failure, or request
 that cannot be publicly serialized returns no budget decision rather than a
 partial native count. This includes the Developer-unsupported or
 transformer-specific `labels`, routing/model-selection, response-schema,
 speech/image/audio, and Model Armor extras. Cancellation propagates without
-starting generation. A model absent from both documented limits and valid API
-metadata is unavailable: an exact count cannot justify an inferred input-window
+starting generation. A model without valid API metadata is unavailable for
+counting: an exact count cannot justify an inferred input-window
 admission limit. An `extra_request_params`
 override for `tools` or `system_instruction`, and a noncanonical
 `cached_content` value, are likewise unavailable rather than reimplementing

@@ -26,17 +26,24 @@ from amplifier_module_provider_gemini import (
 )
 
 
+def count_catalog():
+    # Synthetic metadata for wire tests; cold discovery is exercised separately.
+    return [{
+        "id": model, "context_window": 1_048_576, "max_output_tokens": 65_536,
+        "generation_methods": ["generateContent", "countTokens"],
+    } for model in ("gemini-3.7-flash", "gemini-2.5-flash")]
+
+
 @pytest.fixture(autouse=True)
-def empty_discovery_inventory(monkeypatch):
-    """These count-only cases have no discovered models or live metadata I/O."""
+def offline_count_inventory(monkeypatch):
     async def fetch(self):
-        return []
+        return count_catalog()
 
     monkeypatch.setattr(GeminiProvider, "_fetch_discovery_models", fetch)
 
 
 def _provider(*, use_streaming: bool = False) -> GeminiProvider:
-    return GeminiProvider(
+    provider = GeminiProvider(
         api_key="test-key",
         config={
             "default_model": "gemini-3.7-flash",
@@ -55,6 +62,9 @@ def _provider(*, use_streaming: bool = False) -> GeminiProvider:
             },
         },
     )
+
+    provider._model_metadata = {item["id"]: item for item in count_catalog()}
+    return provider
 
 
 def _request() -> ChatRequest:
@@ -506,8 +516,8 @@ def test_only_developer_api_instances_advertise_native_counting() -> None:
     ).get_info().capabilities
     assert "request_budget" not in no_key
     assert "request_budget:provider_count" not in no_key
-    assert "request_budget" not in unknown
-    assert "request_budget:provider_count" not in unknown
+    assert "request_budget" in unknown
+    assert "request_budget:provider_count" in unknown
 
 
 @pytest.mark.asyncio
@@ -832,7 +842,6 @@ async def test_http_options_gate_count_advertisement_and_dispatch_for_all_reques
             {
                 "provider": "gemini",
                 "method": "developer.countTokens",
-                "model": "gemini-3.7-flash",
                 "reason": "unsupported_route",
             }
         ]
@@ -958,7 +967,7 @@ async def test_unsupported_route_reports_unsupported_route(
     events = _unavailable_events(coordinator)
     assert len(events) == 1
     assert events[0]["reason"] == "unsupported_route"
-    assert events[0]["model"] == "gemini-3.7-flash"
+    assert "model" not in events[0]
 
 
 @pytest.mark.asyncio

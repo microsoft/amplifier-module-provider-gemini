@@ -1,164 +1,160 @@
-"""`get_info()` must publish a context window, and the RIGHT one.
+"""Synchronous provider information exposes exact discovered limits only."""
 
-Why this file exists
---------------------
-`amplifier-module-context-simple._calculate_budget` sizes a session by reading
-`provider.get_info().defaults["context_window"]` and `["max_output_tokens"]`,
-in that order of preference, and falls back to a conservative constant when a
-provider publishes neither.
-
-This provider published neither. So every Gemini session ran on that fallback
--- 200,000 tokens by default, 300,000 where a bundle configured it -- against
-models that actually accept 1,048,576. Roughly 70% of the window went unused,
-silently: nothing errors when a budget is too small, it just compacts early.
-
-The window was never unknown. `list_models()` has always read
-`input_token_limit` straight off the live API; the number simply never reached
-the budget path.
-
-These tests pin the contract at the seam that consumes it: the exact pair of
-keys, on the configured model, with limits that are current rather than
-generations stale.
-"""
-
-from __future__ import annotations
-
+import httpx
 import pytest
 
+from amplifier_core.message_models import ChatRequest, Message
 from amplifier_module_provider_gemini import GeminiProvider
-from amplifier_module_provider_gemini._capabilities import (
-    DEFAULT_LIMITS,
-    get_limits,
-)
-
-#: Every current Gemini text model, verified 2026-09-15 against
-#: https://ai.google.dev/gemini-api/docs/models/<id> ("Token limits").
-CURRENT_CONTEXT_WINDOW = 1_048_576
-CURRENT_MAX_OUTPUT = 65_536
-
-#: What context-simple falls back to when a provider publishes no window.
-#: Named here so the assertion below says WHY the number matters.
-CONTEXT_SIMPLE_FALLBACK = 200_000
+from tests.test_model_discovery import provider_at
 
 
-def _provider(**config) -> GeminiProvider:
-    return GeminiProvider(api_key="test-key", config=config)
+@pytest.fixture(autouse=True)
+def isolated_environment(monkeypatch):
+    monkeypatch.setattr("os.environ", {})
 
 
-# ---------------------------------------------------------------------------
-# 1. The keys context-simple actually reads.
-# ---------------------------------------------------------------------------
+def record(model="gemini-3.8-flash", **metadata):
+    return {
+        "name": "models/" + model,
+        "inputTokenLimit": 12345,
+        "outputTokenLimit": 678,
+        "supportedGenerationMethods": ["generateContent", "countTokens"],
+        **metadata,
+    }
 
 
-def test_get_info_publishes_both_keys_context_simple_reads():
-    """Both, or the budget path ignores them: it gates on `if cw and mot`."""
-    defaults = _provider().get_info().defaults
-
-    assert defaults["context_window"] == CURRENT_CONTEXT_WINDOW
-    assert defaults["max_output_tokens"] == CURRENT_MAX_OUTPUT
+def request():
+    return ChatRequest(messages=[Message(role="user", content="Synthetic input")])
 
 
-def test_published_window_is_far_above_the_fallback_it_replaces():
-    """The whole point: stop running a 1M model on a 200K budget."""
-    published = _provider().get_info().defaults["context_window"]
+@pytest.mark.parametrize("model", [
+    "gemini-3.8-flash", "gemini-3.8-flash-dated", "gemini-future-model",
+])
+def test_cold_info_has_no_invented_limits_and_keeps_async_budget_reachable(
+    monkeypatch, model,
+):
+    def no_client(*args, **kwargs):
+        raise AssertionError("Synchronous information must not construct an SDK client")
 
-    assert published > CONTEXT_SIMPLE_FALLBACK * 5, (
-        f"Gemini sessions ran on context-simple's "
-        f"{CONTEXT_SIMPLE_FALLBACK:,}-token fallback because this provider "
-        f"published no window; it must now publish its real "
-        f"{CURRENT_CONTEXT_WINDOW:,}."
-    )
+    monkeypatch.setattr("google.genai.Client", no_client)
+    provider = GeminiProvider(api_key="fixture-key", config={"default_model": model})
+    info = provider.get_info()
 
-
-# ---------------------------------------------------------------------------
-# 2. The CONFIGURED model, not a hardcoded one.
-# ---------------------------------------------------------------------------
-
-
-def test_get_info_reports_the_configured_model_not_a_hardcoded_id():
-    """`defaults["model"]` was pinned to gemini-3.7-flash regardless of config."""
-    provider = _provider(default_model="gemini-2.5-pro")
-
-    assert provider.get_info().defaults["model"] == "gemini-2.5-pro"
+    assert info.defaults["model"] == model
+    assert not {"context_window", "max_output_tokens", "max_tokens"} & info.defaults.keys()
+    assert {"request_budget", "request_budget:provider_count"} <= set(info.capabilities)
+    assert provider.max_tokens is None
+    assert provider._client is None
+    assert provider._model_metadata is None
 
 
-def test_limits_follow_the_configured_model():
-    provider = _provider(default_model="gemini-2.5-flash-lite")
-    defaults = provider.get_info().defaults
-
-    limits = get_limits("gemini-2.5-flash-lite")
-    assert defaults["context_window"] == limits.context_window
-    assert defaults["max_output_tokens"] == limits.max_output_tokens
-
-
-# ---------------------------------------------------------------------------
-# 3. The stale 8,192 output cap is gone.
-# ---------------------------------------------------------------------------
-
-
-def test_default_output_cap_is_not_the_stale_8192():
-    """8,192 predates every model this provider serves."""
-    provider = _provider()
-
-    assert provider.max_tokens == CURRENT_MAX_OUTPUT
-    assert provider.max_tokens != 8192
-
-
-def test_get_info_max_tokens_default_is_not_the_stale_8192():
-    assert _provider().get_info().defaults["max_tokens"] == CURRENT_MAX_OUTPUT
+@pytest.mark.asyncio
+@pytest.mark.parametrize("selected,expected", [
+    ("gemini-3.8-flash", (12345, 678)),
+    ("gemini-3.8-flash-dated", (9876, 321)),
+])
+async def test_info_and_generation_defaults_follow_exact_discovered_model(selected, expected):
+    rows = [record(), record("gemini-3.8-flash-dated", inputTokenLimit=9876, outputTokenLimit=321)]
+    async with provider_at(
+        lambda _: httpx.Response(200, json={"models": rows}),
+        config={"default_model": selected},
+    ) as (provider, sent):
+        await provider.list_models(filters={})
+        info = provider.get_info()
+        assert info.defaults["model"] == selected
+        assert info.defaults["context_window"] == expected[0]
+        assert info.defaults["max_output_tokens"] == expected[1]
+        assert info.defaults["max_tokens"] == expected[1]
+        assert provider._build_request_plan(request()).config.max_output_tokens == expected[1]
+        info.defaults["context_window"] = 1
+        assert provider.get_info().defaults["context_window"] == expected[0]
+        assert len(sent) == 1
 
 
-def test_explicit_config_still_wins_over_the_model_default():
-    """Publishing a model default must not override an operator's choice."""
-    assert _provider(max_output_tokens=4_096).max_tokens == 4_096
+@pytest.mark.asyncio
+@pytest.mark.parametrize("selected", ["gemini-3.8-flash-unlisted", "gemini-future-model"])
+async def test_missing_exact_record_does_not_borrow_known_prefix_or_default(selected):
+    async with provider_at(
+        lambda _: httpx.Response(200, json={"models": [record()]}),
+        config={"default_model": selected},
+    ) as (provider, sent):
+        await provider.list_models(filters={})
+        assert not {"context_window", "max_output_tokens", "max_tokens"} & provider.get_info().defaults.keys()
+        assert provider._build_request_plan(request()).config.max_output_tokens is None
+        assert len(sent) == 1
 
 
-# ---------------------------------------------------------------------------
-# 4. Unknown and suffixed model ids.
-# ---------------------------------------------------------------------------
+@pytest.mark.asyncio
+@pytest.mark.parametrize("metadata", [
+    {},
+    {"inputTokenLimit": 12345},
+    {"outputTokenLimit": 678},
+    {"inputTokenLimit": 0, "outputTokenLimit": 678},
+    {"inputTokenLimit": 12345, "outputTokenLimit": 0},
+])
+async def test_incomplete_or_zero_limits_remain_unknown(metadata):
+    row = {"name": "models/gemini-3.8-flash", **metadata}
+    async with provider_at(
+        lambda _: httpx.Response(200, json={"models": [row]}),
+    ) as (provider, sent):
+        await provider.list_models(filters={})
+        assert not {"context_window", "max_output_tokens", "max_tokens"} & provider.get_info().defaults.keys()
+        assert provider._build_request_plan(request()).config.max_output_tokens is None
+        assert len(sent) == 1
 
 
-def test_unknown_model_gets_the_documented_default():
-    limits = get_limits("gemini-9.9-something-unreleased")
-
-    assert limits == DEFAULT_LIMITS
-    assert limits.context_window == CURRENT_CONTEXT_WINDOW
-
-
-def test_dated_alias_resolves_to_its_base_model():
-    """A suffixed id must not silently fall to the unknown-model branch."""
-    assert get_limits("gemini-3.7-flash-preview-09-2026") == get_limits(
-        "gemini-3.7-flash"
-    )
-
-
-def test_longest_prefix_wins_over_a_shorter_one():
-    """`gemini-3.5-flash-lite` must not resolve via `gemini-3.5-flash`."""
-    assert get_limits("gemini-3.5-flash-lite") == get_limits("gemini-3.5-flash-lite")
-    assert get_limits("gemini-3.5-flash-lite-2026-07") == get_limits(
-        "gemini-3.5-flash-lite"
-    )
+@pytest.mark.asyncio
+@pytest.mark.parametrize("key", ["max_output_tokens", "max_tokens"])
+async def test_explicit_output_config_survives_discovery(key):
+    async with provider_at(
+        lambda _: httpx.Response(200, json={"models": [record()]}),
+        config={key: 99},
+    ) as (provider, sent):
+        assert provider.get_info().defaults["max_output_tokens"] == 99
+        assert "context_window" not in provider.get_info().defaults
+        await provider.list_models(filters={})
+        assert provider.get_info().defaults["context_window"] == 12345
+        assert provider.get_info().defaults["max_output_tokens"] == 99
+        assert provider._build_request_plan(request()).config.max_output_tokens == 99
+        assert provider.max_tokens == 99
+        assert len(sent) == 1
 
 
-@pytest.mark.parametrize(
-    "model_id",
-    [
-        "gemini-3.8-flash",
-        "gemini-3.7-flash",
-        "gemini-3.6-flash",
-        "gemini-3.5-flash",
-        "gemini-3.5-flash-lite",
-        "gemini-3.1-flash-lite",
-        "gemini-3.1-pro-preview",
-        "gemini-3-flash-preview",
-        "gemini-2.5-pro",
-        "gemini-2.5-flash",
-        "gemini-2.5-flash-lite",
-    ],
-)
-def test_every_tabled_model_carries_current_limits(model_id: str):
-    """Uniform today -- asserted per model so the next divergence breaks a row."""
-    limits = get_limits(model_id)
+@pytest.mark.asyncio
+async def test_invalid_output_config_uses_discovery_without_becoming_an_override():
+    async with provider_at(
+        lambda _: httpx.Response(200, json={"models": [record()]}),
+        config={"max_output_tokens": "not-a-number"},
+    ) as (provider, sent):
+        assert provider.max_tokens is None
+        assert "max_output_tokens" not in provider.get_info().defaults
+        await provider.list_models(filters={})
+        assert provider.get_info().defaults["max_output_tokens"] == 678
+        assert provider._build_request_plan(request()).config.max_output_tokens == 678
+        assert provider.max_tokens is None
+        assert len(sent) == 1
 
-    assert limits.context_window == CURRENT_CONTEXT_WINDOW
-    assert limits.max_output_tokens == CURRENT_MAX_OUTPUT
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("methods,counting", [
+    (["generateContent"], False),
+    (["generateContent", "countTokens"], True),
+])
+async def test_generation_limits_do_not_require_native_count_support(methods, counting):
+    async with provider_at(
+        lambda _: httpx.Response(200, json={"models": [
+            record(supportedGenerationMethods=methods),
+        ]}),
+        host="generativelanguage.googleapis.com",
+    ) as (provider, sent):
+        # The fixture binds the actual canonical endpoint above; establish the
+        # same route witness the provider records when constructing its client.
+        provider._count_route_client = provider._client
+        provider._client_uses_canonical_developer_route = True
+        await provider.list_models(filters={})
+        info = provider.get_info()
+        assert info.defaults["context_window"] == 12345
+        assert info.defaults["max_output_tokens"] == 678
+        assert provider._build_request_plan(request()).config.max_output_tokens == 678
+        assert ("request_budget" in info.capabilities) is counting
+        assert len(sent) == 1

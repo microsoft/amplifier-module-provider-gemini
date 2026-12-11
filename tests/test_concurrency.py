@@ -30,6 +30,9 @@ from amplifier_core.message_models import ChatRequest, Message
 from amplifier_module_provider_gemini import GeminiProvider
 
 
+pytestmark = pytest.mark.usefixtures("offline_protocol_catalog")
+
+
 # ---------------------------------------------------------------------------
 # Shared test helpers
 # ---------------------------------------------------------------------------

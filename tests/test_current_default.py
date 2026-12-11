@@ -4,6 +4,11 @@ from amplifier_module_provider_gemini import GeminiProvider
 from amplifier_core.message_models import ChatRequest, Message
 from tests.test_thinking_level import _run_complete
 
+import pytest
+
+
+pytestmark = pytest.mark.usefixtures("offline_protocol_catalog")
+
 
 def test_default_is_current_flash():
     assert GeminiProvider(api_key="test").default_model == "gemini-3.8-flash"

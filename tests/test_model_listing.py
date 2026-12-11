@@ -96,5 +96,21 @@ def test_actual_methods_override_name_assumptions():
         {"id": "gemini-3.5-flash-lite", "generation_methods": []},
         {"id": "custom-chat", "generation_methods": ["generateContent"]},
     ]
-    assert [r["id"] for r in DEFAULT_FILTERS.select(records)] == ["gemini-3.7-flash"]
+    assert [r["id"] for r in DEFAULT_FILTERS.select(records)] == ["custom-chat", "gemini-3.7-flash"]
     assert [r["id"] for r in ModelFilters(chat_only=True).select(records)] == ["custom-chat", "gemini-3.7-flash"]
+
+
+def test_latest_policy_keeps_future_untiered_chat_records_without_an_id_allowlist():
+    records = [
+        {"id": "gemini-future-element", "generation_methods": ["generateContent"]},
+        {"id": "publishers/google/models/future-chat", "generation_methods": ["streamGenerateContent"]},
+        {"id": "gemini-future-unknown"},
+        {"id": "gemini-future-counter", "generation_methods": ["countTokens"]},
+        {"id": "gemini-future-image", "generation_methods": ["generateContent"]},
+    ]
+    assert [r["id"] for r in DEFAULT_FILTERS.select(records)] == [
+        "gemini-future-element", "publishers/google/models/future-chat",
+    ]
+    assert [r["id"] for r in ModelFilters(latest_per_tier=True).select(records)] == [
+        "gemini-future-element", "gemini-future-image", "publishers/google/models/future-chat",
+    ]

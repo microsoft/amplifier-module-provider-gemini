@@ -16,6 +16,8 @@ Covers the fail-before/pass-after behaviors this hardening fixes:
   "did you mean" guess.
 """
 
+import pytest
+
 from amplifier_module_provider_gemini import GeminiProvider
 from amplifier_module_provider_gemini import _parse_config_bool
 from amplifier_module_provider_gemini import _parse_config_number
@@ -249,11 +251,19 @@ def test_max_tokens_string_value_still_coerced_through_alias():
     assert provider.max_tokens == 3000
 
 
-def test_neither_key_set_uses_default():
-    """The default output cap comes from the model, not a stale constant.
-
-    It was hardcoded 8192 -- three generations out of date. Every current
-    Gemini model accepts 65,536 output tokens.
-    """
+def test_neither_key_set_leaves_output_unknown_until_discovery():
     provider = GeminiProvider(api_key="test-key", config={})
-    assert provider.max_tokens == 65_536
+    assert provider.max_tokens is None
+    assert "max_output_tokens" not in provider.get_info().defaults
+    assert provider._client is None
+
+
+@pytest.mark.parametrize("key", ["max_output_tokens", "max_tokens"])
+@pytest.mark.parametrize("value", ["not-a-number", True, False])
+def test_invalid_output_config_does_not_invent_a_model_default(caplog, key, value):
+    with caplog.at_level("WARNING"):
+        provider = GeminiProvider(api_key="test-key", config={key: value})
+    assert provider.max_tokens is None
+    assert "max_output_tokens" not in provider.get_info().defaults
+    assert provider._client is None
+    assert any("invalid config 'max_output_tokens'" in rec.message for rec in caplog.records)

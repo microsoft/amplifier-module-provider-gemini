@@ -274,10 +274,10 @@ async def test_default_discovery_keeps_advertised_gemini_4_models(api_version):
         api_version=api_version,
     ) as (provider, sent):
         assert await provider.list_models(filters={}) == envelope(all_ids)
-        assert await provider.list_models() == envelope(named_ids + numeric_ids)
+        assert await provider.list_models() == envelope(named_ids + numeric_ids + ["gemini-4-argon-experimental"])
         assert await provider.list_models(filters={
             "latest_per_tier": True, "exclude": ["gemini-4-neon"],
-        }) == envelope(named_ids[:-1] + numeric_ids)
+        }) == envelope(named_ids[:-1] + numeric_ids + other_ids[1:])
         assert len(sent) == 3
 
 
