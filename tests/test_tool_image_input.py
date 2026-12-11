@@ -209,6 +209,7 @@ def wire_client(p, receive):
 async def test_media_dispatch_revalidates_exact_request_after_hook(stream):
     p = provider(stream=stream)
     request = tool_request()
+    request.messages[-1].metadata = {"experimental.media.v1": {"refs": []}}
     options = {"model": p.default_model}
     witness_calls = []
     sent = []
@@ -251,6 +252,7 @@ async def test_media_witness_rechecked_on_provider_retry():
     p = provider()
     p._retry_config = RetryConfig(max_retries=1, initial_delay=0.001)
     request = tool_request()
+    request.messages[-1].metadata = {"experimental.media.v1": {"refs": []}}
     sent = []
     calls = []
 
@@ -512,6 +514,7 @@ async def test_existing_native_counter_counts_the_same_tool_pixels(monkeypatch):
 async def test_prepared_count_requires_witness_at_http_boundary(monkeypatch):
     p = provider()
     request = tool_request()
+    request.messages[-1].metadata = {"experimental.media.v1": {"refs": []}}
     calls = []
 
     def validate(candidate, *, purpose, request_options):
