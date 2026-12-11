@@ -2570,6 +2570,8 @@ class GeminiProvider:
         if reason is not None:
             await self._report_request_budget_unavailable(reason)
             return None
+        # Capture the exact discovered limits before the awaited count. A
+        # concurrent catalogue refresh must not change this request's allowance.
         limits = self._count_limits(plan.model)
         max_output_tokens = getattr(plan.config, "max_output_tokens", None)
         if (
@@ -2581,6 +2583,18 @@ class GeminiProvider:
                 _BUDGET_UNAVAILABLE_INVALID_OUTPUT_LIMIT
             )
             return None
+        input_limit = limits.context_window
+        if plan.model == "gemini-4-neon":
+            # Neon documents a shared input/output window. This is protocol
+            # arithmetic, not a model inventory or static token-limit fallback:
+            # both numeric limits still come from this connection's discovery.
+            # The final merged output cap includes thinking; reserve it once.
+            if max_output_tokens >= input_limit:
+                await self._report_request_budget_unavailable(
+                    _BUDGET_UNAVAILABLE_INVALID_OUTPUT_LIMIT
+                )
+                return None
+            input_limit -= max_output_tokens
         count, reason, http_status = await self._count_request_tokens(
             plan, validate_media=validate_media
         )
@@ -2591,7 +2605,6 @@ class GeminiProvider:
             )
             return None
 
-        input_limit = limits.context_window
         if count <= input_limit:
             target = context_estimate
         elif context_estimate <= 0:
