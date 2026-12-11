@@ -26,6 +26,15 @@ from amplifier_module_provider_gemini import (
 )
 
 
+@pytest.fixture(autouse=True)
+def empty_discovery_inventory(monkeypatch):
+    """These count-only cases have no discovered models or live metadata I/O."""
+    async def fetch(self):
+        return []
+
+    monkeypatch.setattr(GeminiProvider, "_fetch_discovery_models", fetch)
+
+
 def _provider(*, use_streaming: bool = False) -> GeminiProvider:
     return GeminiProvider(
         api_key="test-key",

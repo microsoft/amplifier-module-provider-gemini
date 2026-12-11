@@ -50,6 +50,7 @@ from amplifier_core.utils import redact_secrets
 from amplifier_core.message_models import ChatRequest
 from ._capabilities import DEFAULT_LIMITS
 from ._capabilities import get_limits
+from ._capabilities import ModelLimits
 from ._capabilities import has_exact_model_limits
 from ._capabilities import has_known_limits
 from ._cost import compute_cost
@@ -141,6 +142,7 @@ _BUDGET_UNAVAILABLE_REQUEST_PROJECTION = "request_projection_unavailable"
 _BUDGET_UNAVAILABLE_INVALID_OUTPUT_LIMIT = "invalid_output_limit"
 _BUDGET_UNAVAILABLE_HTTP_ERROR = "http_error"
 _BUDGET_UNAVAILABLE_INVALID_RESPONSE = "invalid_response"
+_BUDGET_UNAVAILABLE_MODEL_METADATA = "model_metadata_unavailable"
 
 def _safe_event_model(model: Any) -> str | None:
     """Publish only an exact documented ID, never caller-controlled suffixes."""
@@ -1137,6 +1139,7 @@ class GeminiProvider:
         # fixed Developer counter; generation keeps using the caller's client.
         self._client_uses_canonical_developer_route: bool | None = None
         self._count_route_client: Any = None
+        self._model_metadata: dict[str, dict[str, Any]] | None = None
         self._add_cost = (
             add_cost if add_cost is not None else lambda cost, model=None: None
         )
@@ -1399,6 +1402,21 @@ class GeminiProvider:
             "mime_types": sorted(mimes) if positions else [],
         }
 
+    def _count_limits(self, model: str) -> ModelLimits | None:
+        """Use documented limits or the exact model's authentic API metadata."""
+        if has_known_limits(model):
+            return get_limits(model)
+        record = (self._model_metadata or {}).get(model, {})
+        limits = (record.get("context_window"), record.get("max_output_tokens"))
+        methods = record.get("generation_methods", [])
+        if (
+            all(type(value) is int and value > 0 for value in limits)
+            and "countTokens" in methods
+            and {"generateContent", "streamGenerateContent"}.intersection(methods)
+        ):
+            return ModelLimits(*limits)
+        return None
+
     def _native_counting_unavailable_reason(self, model: Any) -> str | None:
         """Return the safe reason code blocking native counting, or ``None``.
 
@@ -1410,7 +1428,7 @@ class GeminiProvider:
         if (
             not isinstance(model, str)
             or not model.startswith("gemini-")
-            or not has_known_limits(model)
+            or self._count_limits(model) is None
         ):
             return _BUDGET_UNAVAILABLE_UNSUPPORTED_MODEL
         if not isinstance(self._api_key, str) or not self._api_key:
@@ -1484,7 +1502,7 @@ class GeminiProvider:
         The model reported is `self.default_model` -- what this instance was
         actually configured with -- not a hardcoded id.
         """
-        limits = get_limits(self.default_model)
+        limits = self._count_limits(self.default_model) or get_limits(self.default_model)
         capabilities = ["streaming", "tools", "thinking", "json_mode", "batch"]
         # The adapter is Developer API-only. Individual request shapes still
         # return no decision when their public serialization cannot be counted.
@@ -1834,11 +1852,16 @@ class GeminiProvider:
                     },
                 )
 
-        return await retry_with_backoff(
+        self._model_metadata = None
+        models = await retry_with_backoff(
             _do_list_models,
             self._retry_config,
             on_retry=_on_retry,
         )
+        # Share one provider-lifetime snapshot with counting. Ordinary listing
+        # still refetches, replacing this only after all pages are validated.
+        self._model_metadata = {model["id"]: model for model in models}
+        return models
 
     async def list_models(
         self, *, filters: Mapping[str, object] | None = None
@@ -2243,9 +2266,15 @@ class GeminiProvider:
             [message.model_dump() for message in conversation], model=model
         )
         temperature = request.temperature or kwargs.get("temperature", self.temperature)
-        max_tokens = request.max_output_tokens or kwargs.get(
-            "max_tokens", self.max_tokens
-        )
+        default_max_tokens = self.max_tokens
+        if not has_known_limits(model) and not any(
+            self.config.get(key) not in (None, "")
+            for key in ("max_output_tokens", "max_tokens")
+        ):
+            limits = self._count_limits(model)
+            if limits is not None:
+                default_max_tokens = limits.max_output_tokens
+        max_tokens = request.max_output_tokens or kwargs.get("max_tokens", default_max_tokens)
         config = genai.types.GenerateContentConfig(
             temperature=temperature,
             max_output_tokens=max_tokens,
@@ -2496,6 +2525,21 @@ class GeminiProvider:
         validate_media = self._media_attempt_guard(request, options)
         validate_media("count")
         selected_model = options.get("model", self.default_model)
+        if (
+            isinstance(selected_model, str)
+            and selected_model.startswith("gemini-")
+            and not has_known_limits(selected_model)
+            and self._model_metadata is None
+            and isinstance(self._api_key, str) and self._api_key
+            and self._chat_image_route()
+        ):
+            try:
+                await self._list_models_from_api()
+            except LLMError:
+                await self._report_request_budget_unavailable(
+                    _BUDGET_UNAVAILABLE_MODEL_METADATA, selected_model
+                )
+                return None
         reason = self._native_counting_unavailable_reason(selected_model)
         if reason is not None:
             await self._report_request_budget_unavailable(reason, selected_model)
@@ -2521,8 +2565,10 @@ class GeminiProvider:
         if reason is not None:
             await self._report_request_budget_unavailable(reason, plan.model)
             return None
+        # Keep this request's documented/discovered snapshot across the await.
+        # A concurrent catalog refresh must not change an in-flight allowance.
+        limits = self._count_limits(plan.model)
         max_output_tokens = getattr(plan.config, "max_output_tokens", None)
-        limits = get_limits(plan.model)
         if (
             isinstance(max_output_tokens, bool)
             or not isinstance(max_output_tokens, int)
