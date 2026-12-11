@@ -186,9 +186,9 @@ async def test_plain_text_does_not_require_a_media_witness(rig, operation, capab
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("operation", ["budget", "complete", "stream"])
-@pytest.mark.parametrize("shape", ["marked", "warning", "unmarked-image"])
+@pytest.mark.parametrize("shape", ["marked", "warning"])
 async def test_prepared_media_is_validated_at_both_boundaries(rig, operation, shape):
-    request = _text(marked=shape != "unmarked-image")
+    request = _text(marked=True)
     if shape == "warning":
         request.messages[-1].content = [
             TextBlock(text="[Image unavailable: synthetic missing bytes; no pixels supplied]")
@@ -203,13 +203,11 @@ async def test_prepared_media_is_validated_at_both_boundaries(rig, operation, sh
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("operation", ["budget", "complete", "stream"])
-@pytest.mark.parametrize("shape", ["marked", "malformed-marker", "unmarked-image"])
+@pytest.mark.parametrize("shape", ["marked", "malformed-marker"])
 async def test_unprepared_media_is_refused_before_transport(rig, operation, shape):
-    request = _text(marked=shape != "unmarked-image")
+    request = _text(marked=True)
     if shape == "malformed-marker":
         request.messages[-1].metadata[NAMESPACE] = None
-    if shape == "unmarked-image":
-        request.messages[-1].content.append(_image())
     with pytest.raises(InvalidRequestError):
         await _invoke(rig, request, operation)
     _assert_not_sent(rig)
@@ -218,8 +216,8 @@ async def test_unprepared_media_is_refused_before_transport(rig, operation, shap
 @pytest.mark.asyncio
 @pytest.mark.parametrize("operation", ["budget", "complete", "stream"])
 @pytest.mark.parametrize("prepared", [False, True])
-async def test_disabled_bound_capability_is_not_legacy_inline(rig, operation, prepared):
-    request = _text()
+async def test_disabled_bound_capability_refuses_marked_media(rig, operation, prepared):
+    request = _text(marked=True)
     request.messages[-1].content.append(_image())
     if prepared:
         rig.cap.prepare(request)
@@ -283,15 +281,11 @@ async def test_hook_changes_are_revalidated_before_send(rig, operation, change):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("operation", ["budget", "complete", "stream"])
-@pytest.mark.parametrize("shape", ["marker", "image"])
-async def test_text_cannot_acquire_unprepared_media_before_send(rig, operation, shape):
+async def test_text_cannot_acquire_unprepared_media_before_send(rig, operation):
     request = _text()
 
     def mutate():
-        if shape == "marker":
-            request.messages[-1].metadata[NAMESPACE] = {"refs": []}
-        else:
-            request.messages[-1].content.append(_image())
+        request.messages[-1].metadata[NAMESPACE] = {"refs": []}
 
     rig.coordinator.hooks.callback = mutate
     rig.callbacks.before_count = mutate
@@ -321,7 +315,7 @@ async def test_media_shaped_tool_json_is_not_an_image_input(rig, operation):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("operation", ["budget", "complete", "stream"])
 @pytest.mark.parametrize("envelope", [False, True])
-async def test_unprepared_tool_images_cannot_bypass_the_guard(rig, operation, envelope):
+async def test_unprepared_marked_tool_images_cannot_bypass_the_guard(rig, operation, envelope):
     request = _text()
     content = [_image()]
     if envelope:
@@ -332,7 +326,13 @@ async def test_unprepared_tool_images_cannot_bypass_the_guard(rig, operation, en
             )
         ]
     request.messages.append(
-        Message(role="tool", tool_call_id="call", name="lookup", content=content)
+        Message(
+            role="tool",
+            tool_call_id="call",
+            name="lookup",
+            content=content,
+            metadata={NAMESPACE: {"refs": []}},
+        )
     )
     with pytest.raises(InvalidRequestError):
         await _invoke(rig, request, operation)
@@ -341,11 +341,32 @@ async def test_unprepared_tool_images_cannot_bypass_the_guard(rig, operation, en
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("operation", ["budget", "complete", "stream"])
-async def test_legacy_unmanaged_inline_images_remain_supported(rig, operation):
-    rig.coordinator.capability = None
+@pytest.mark.parametrize("capability", ["enabled", "disabled", "unbound"])
+@pytest.mark.parametrize("model", [MODEL, "gemini-4-neon"])
+@pytest.mark.parametrize("role", ["user", "tool"])
+async def test_ordinary_inline_images_do_not_require_a_media_witness(
+    rig, operation, capability, model, role
+):
+    rig.provider.default_model = model
+    if capability == "disabled":
+        rig.cap.enabled = False
+    elif capability == "unbound":
+        rig.coordinator.capability = None
     request = _text()
-    request.messages[-1].content.append(_image())
+    if role == "tool":
+        request.messages += [
+            Message(role="assistant", content=[
+                ToolCallBlock(id="call", name="lookup", input={})
+            ]),
+            Message(
+                role="tool", tool_call_id="call", name="lookup",
+                content=[TextBlock(text="before"), _image(), TextBlock(text="after")],
+            ),
+        ]
+    else:
+        request.messages[-1].content.append(_image())
     await _invoke(rig, request, operation)
+    assert rig.cap.calls == []
 
 
 @pytest.mark.asyncio
@@ -524,7 +545,7 @@ async def test_real_foundation_private_projection_protocol(rig, operation, shape
         store.request_only_verifier = lambda *args, **kwargs: False
     cap = media.SessionMediaCapability(store, enabled=True)
     rig.coordinator.capability = cap
-    request = _text(marked=shape == "warning")
+    request = _text(marked=shape != "plain")
     prepared = None
     if shape != "plain":
         request.messages[-1].content.append(_image())

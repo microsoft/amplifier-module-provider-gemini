@@ -646,9 +646,11 @@ positions on the canonical Developer `v1beta` route only. It reports the MIME
 intersection (PNG/JPEG/WebP) when tool positions are included; user-only
 requests can also advertise HEIC/HEIF. An injected client, a custom endpoint,
 or a per-request SDK HTTP override is not enough to establish route support.
-When the host binds enabled `experimental.media.v1`, the adapter revalidates
-the exact private request before count and each buffered or streaming send
-attempt. It does not hydrate references itself.
+For requests carrying `experimental.media.v1` metadata, the adapter revalidates
+the exact private request against the host's enabled `experimental.media.v1`
+capability before count and each buffered or streaming send attempt. Ordinary
+unmarked inline image requests remain unaffected even when the capability is
+mounted, and the adapter does not hydrate references itself.
 
 The existing native counter sees the same projected image-bearing request as
 generation, with the same route/model eligibility rules. Raw hook copies omit
