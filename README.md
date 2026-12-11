@@ -701,12 +701,23 @@ Verified live: `thinking_budget=0` on `gemini-3.7-flash` still produced thinking
 
 ### Native preflight counting is Gemini Developer API-only
 
-For a configured, limit-tabled `gemini-*` Developer API model, `request_budget()` can call
+For a configured `gemini-*` Developer API model with known limits, `request_budget()` can call
 `POST /v1beta/models/{model}:countTokens` with the documented nested
 `generateContentRequest` body. It uses the same provider-owned request plan as
 generation and includes converted system/developer messages, inline images,
 thought signatures, function declarations/results, `toolConfig`,
 `safetySettings`, `generationConfig`, and `cachedContent`.
+
+Documented models retain their existing limits. A newer model uses the exact
+record returned by the same API discovery owner as `list_models`: positive
+`inputTokenLimit` and `outputTokenLimit`, plus `countTokens` and chat generation
+in `supportedGenerationMethods`. Discovery runs once on the provider instance
+when needed; ordinary model listing refreshes the snapshot after all pages
+validate, and a failed refresh clears it. No separate disk cache or expiry is
+used. Unknown or incomplete metadata never borrows another model's limits.
+For a discovered model, both counting and generation use its output limit as
+the default; an explicit output setting remains unchanged. Synchronous
+`get_info()` does not advertise counting for an undiscovered model.
 
 The nested `generateContentRequest` carries its own REQUIRED `model` field
 (`models/<selected model>`), per the REST `CountTokensRequest` contract. It is
@@ -718,9 +729,11 @@ When `request_budget()` returns no decision, it also makes a best-effort
 `provider`, `method`, an optional selected `model`, a fixed `reason` code, and an
 integer `http_status` when one exists. The reason codes are
 `unsupported_model`, `unsupported_route`, `request_plan_unavailable`,
-`request_projection_unavailable`, `invalid_output_limit`, `http_error`, and
-`invalid_response`. Exactly one event is emitted per failed budget call, and a
-successful count emits none. Nothing else travels with it: no exception text,
+`request_projection_unavailable`, `invalid_output_limit`, `http_error`,
+`invalid_response`, and `model_metadata_unavailable`. The last code identifies a
+failed discovery, not a malformed count response. Exactly one event is emitted
+per failed budget call, and a successful count emits none. Nothing else travels
+with it: no exception text,
 response body, request body, URL, credential, or environment value, and a
 model ID is included only when it exactly matches a documented ID in the
 provider's limit table. Unknown strings, URLs, suffixed aliases and non-string
@@ -736,8 +749,9 @@ that cannot be publicly serialized returns no budget decision rather than a
 partial native count. This includes the Developer-unsupported or
 transformer-specific `labels`, routing/model-selection, response-schema,
 speech/image/audio, and Model Armor extras. Cancellation propagates without
-starting generation. An unknown model ID is also unavailable: an exact count
-cannot justify an inferred input-window admission limit. An `extra_request_params`
+starting generation. A model absent from both documented limits and valid API
+metadata is unavailable: an exact count cannot justify an inferred input-window
+admission limit. An `extra_request_params`
 override for `tools` or `system_instruction`, and a noncanonical
 `cached_content` value, are likewise unavailable rather than reimplementing
 the SDK's private normalization.
