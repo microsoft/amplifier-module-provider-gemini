@@ -2557,11 +2557,13 @@ class GeminiProvider:
             await self._report_request_budget_unavailable(reason)
             return None
         limits = self._count_limits(plan.model)
+        shared_window = plan.model == "gemini-4-neon"
         max_output_tokens = getattr(plan.config, "max_output_tokens", None)
         if (
             isinstance(max_output_tokens, bool)
             or not isinstance(max_output_tokens, int)
             or max_output_tokens <= 0
+            or (shared_window and max_output_tokens >= limits.context_window)
         ):
             await self._report_request_budget_unavailable(
                 _BUDGET_UNAVAILABLE_INVALID_OUTPUT_LIMIT
@@ -2578,6 +2580,8 @@ class GeminiProvider:
             return None
 
         input_limit = limits.context_window
+        if shared_window:
+            input_limit -= max_output_tokens
         if count <= input_limit:
             target = context_estimate
         elif context_estimate <= 0:

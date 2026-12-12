@@ -727,8 +727,12 @@ channel at all the same reason is logged as a warning instead.
 
 The counter uses the response's `totalTokens` as the input measurement. It does
 not add `cachedContentTokenCount` a second time, does not estimate output, and
-does not increase the discovered raw input limit when a caller lowers
-`max_output_tokens`. A missing/malformed response, HTTP failure, or request
+never increases the discovered window. For `gemini-4-neon`, input and output
+[share that window](https://aistudio.google.com/docs/models/gemini-4-neon).
+The provider subtracts the final output cap once and declines to count if
+that leaves no room for input.
+
+A missing/malformed response, HTTP failure, or request
 that cannot be publicly serialized returns no budget decision rather than a
 partial native count. This includes the Developer-unsupported or
 transformer-specific `labels`, routing/model-selection, response-schema,

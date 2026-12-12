@@ -14,7 +14,7 @@ from amplifier_module_provider_gemini import GeminiProvider
 from tests.test_native_count import _RecordingCoordinator, _unavailable_events
 
 
-MODEL = "gemini-4-neon"
+MODEL = "gemini-4-neon-synthetic"
 
 
 def descriptor(**changes):
@@ -29,7 +29,9 @@ def descriptor(**changes):
 
 
 @pytest_asyncio.fixture
-async def catalog(monkeypatch):
+async def catalog(monkeypatch, request):
+    if hasattr(request, "param"):
+        monkeypatch.setitem(globals(), "MODEL", request.param)
     monkeypatch.setattr(os, "environ", {})
     sent = []
     replies = [{"models": [descriptor()]}]
@@ -132,6 +134,26 @@ async def test_new_model_uses_discovered_limits_for_count_and_same_generation_pl
     # Counting reuses this provider's discovery without another inventory call.
     assert await provider.request_budget(request(), context_estimate=400)
     assert [call.method for call in sent] == ["GET", "POST", "POST"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("catalog", ["gemini-4-neon"], indirect=True)
+@pytest.mark.parametrize("options,expected", [({}, 123), ({"max_tokens": 77}, 77)])
+async def test_neon_reserves_final_output_cap(catalog, options, expected):
+    provider, _, _ = catalog
+    result = await provider.request_budget(request(), context_estimate=400, **options)
+    assert result["max_output_tokens"] == expected
+    assert result["input_limit_tokens"] == 3210 - expected
+    assert provider.get_info().defaults["context_window"] == 3210
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("catalog", ["gemini-4-neon"], indirect=True)
+async def test_neon_refuses_exhausted_window_before_count(catalog):
+    provider, sent, _ = catalog
+    assert await provider.request_budget(request(), context_estimate=400, max_tokens=3210) is None
+    assert [call.method for call in sent] == ["GET"]
+    assert _unavailable_events(provider.coordinator)[-1]["reason"] == "invalid_output_limit"
 
 
 @pytest.mark.asyncio
