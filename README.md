@@ -727,15 +727,10 @@ channel at all the same reason is logged as a warning instead.
 
 The counter uses the response's `totalTokens` as the input measurement. It does
 not add `cachedContentTokenCount` a second time, does not estimate output, and
-never increases the discovered raw window. For the exact `gemini-4-neon` ID,
-[Google documents a shared input/output window](https://aistudio.google.com/docs/models/gemini-4-neon).
-The input allowance is therefore the discovered window minus the final merged
-output cap, once (thinking is part of output). Lowering that cap can recover
-input allowance within the same discovered window. A cap that leaves no input
-allowance is refused before counting. This is a protocol-specific budget rule,
-not a static numeric limit table or availability fallback: absent or incomplete
-API metadata still refuses counting. Other model IDs retain their discovered
-input-ceiling behavior; shared-window semantics are not guessed from a prefix.
+never increases the discovered window. For `gemini-4-neon`, input and output
+[share that window](https://aistudio.google.com/docs/models/gemini-4-neon).
+The provider subtracts the final output cap once and declines to count if
+that leaves no room for input.
 
 A missing/malformed response, HTTP failure, or request
 that cannot be publicly serialized returns no budget decision rather than a

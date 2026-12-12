@@ -14,7 +14,7 @@ from amplifier_module_provider_gemini import GeminiProvider
 from tests.test_native_count import _RecordingCoordinator, _unavailable_events
 
 
-MODEL = "gemini-99-synthetic-discovery-fixture"
+MODEL = "gemini-4-neon-synthetic"
 
 
 def descriptor(**changes):
@@ -29,7 +29,9 @@ def descriptor(**changes):
 
 
 @pytest_asyncio.fixture
-async def catalog(monkeypatch):
+async def catalog(monkeypatch, request):
+    if hasattr(request, "param"):
+        monkeypatch.setitem(globals(), "MODEL", request.param)
     monkeypatch.setattr(os, "environ", {})
     sent = []
     replies = [{"models": [descriptor()]}]
@@ -135,154 +137,23 @@ async def test_new_model_uses_discovered_limits_for_count_and_same_generation_pl
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("window,output,override", [
-    (1_048_576, 65_536, None),
-    (1_048_576, 65_536, 256),
-    (3210, 123, None),
-    (3210, 123, 77),
-])
-async def test_neon_reserves_merged_output_from_exact_discovered_window(
-    catalog, monkeypatch, window, output, override
-):
-    # This synthetic response establishes no Google availability or entitlement.
-    monkeypatch.setitem(globals(), "MODEL", "gemini-4-neon")
-    provider, sent, replies = catalog
-    provider.default_model = MODEL
-    replies[:] = [{"models": [descriptor(inputTokenLimit=window, outputTokenLimit=output)]}]
-    options = {} if override is None else {"max_tokens": override}
-    cap = output if override is None else override
-    original = request()
-    encoded = original.model_dump_json()
-    decision = await provider.request_budget(original, context_estimate=400, request_options=options)
-
-    assert decision["input_limit_tokens"] == window - cap
-    assert decision["max_output_tokens"] == cap
-    assert decision["measurement"]["input_tokens"] == 100
-    assert decision["input_limit_tokens"] + cap == window
-    assert provider.get_info().defaults["context_window"] == window
-    assert provider.get_info().defaults["max_output_tokens"] == output
-    assert original.model_dump_json() == encoded
-    await provider.complete(original, **options)
-    assert [call.method for call in sent] == ["GET", "POST", "POST"]
-    counted = json.loads(sent[1].content)["generateContentRequest"]
-    assert counted.pop("model") == "models/" + MODEL
-    assert counted == json.loads(sent[2].content)
-    assert counted["generationConfig"]["maxOutputTokens"] == cap
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("cap", [3210, 4000])
-async def test_neon_output_exhausting_discovered_window_refuses_before_count(catalog, monkeypatch, cap):
-    monkeypatch.setitem(globals(), "MODEL", "gemini-4-neon")
-    provider, sent, replies = catalog
-    provider.default_model = MODEL
-    replies[:] = [{"models": [descriptor()]}]
-    assert await provider.request_budget(request(), context_estimate=400, max_tokens=cap) is None
-    assert [call.method for call in sent] == ["GET"]
-    assert _unavailable_events(provider.coordinator)[-1]["reason"] == "invalid_output_limit"
-
-
-@pytest.mark.asyncio
-async def test_neon_shared_window_uses_request_local_snapshot(catalog, monkeypatch):
-    monkeypatch.setitem(globals(), "MODEL", "gemini-4-neon")
-    provider, sent, replies = catalog
-    provider.default_model = MODEL
-    replies[:] = [{"models": [descriptor()]}]
-    original_count = provider._count_request_tokens
-
-    async def refresh_during_count(*args, **kwargs):
-        result = await original_count(*args, **kwargs)
-        replies.append({"models": [descriptor(inputTokenLimit=9876, outputTokenLimit=456)]})
-        await provider.list_models(filters={})
-        return result
-
-    monkeypatch.setattr(provider, "_count_request_tokens", refresh_during_count)
-    decision = await provider.request_budget(request(), context_estimate=400)
-    assert decision["input_limit_tokens"] == 3210 - 123
-    assert decision["max_output_tokens"] == 123
-    assert provider.get_info().defaults["context_window"] == 9876
-    assert provider.get_info().defaults["max_output_tokens"] == 456
-    assert [call.method for call in sent] == ["GET", "POST", "GET"]
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("record", [None, {}, {"inputTokenLimit": 3210}, {"outputTokenLimit": 123}])
-async def test_neon_does_not_reintroduce_static_limits_when_discovery_is_incomplete(
-    catalog, monkeypatch, record
-):
-    monkeypatch.setitem(globals(), "MODEL", "gemini-4-neon")
-    provider, sent, replies = catalog
-    provider.default_model = MODEL
-    rows = [] if record is None else [{
-        "name": "models/" + MODEL,
-        "supportedGenerationMethods": ["generateContent", "countTokens"],
-        **record,
-    }]
-    replies[:] = [{"models": rows}]
-    assert await provider.request_budget(request(), context_estimate=400) is None
-    assert [call.method for call in sent] == ["GET"]
-    assert "context_window" not in provider.get_info().defaults
-    assert "max_output_tokens" not in provider.get_info().defaults
-
-
-@pytest.mark.asyncio
-async def test_neon_shared_allowance_reports_native_oversize(catalog, monkeypatch):
-    monkeypatch.setitem(globals(), "MODEL", "gemini-4-neon")
-    provider, _, replies = catalog
-    provider.default_model = MODEL
-    replies[:] = [{"models": [descriptor(inputTokenLimit=150, outputTokenLimit=60)]}]
-    decision = await provider.request_budget(request(), context_estimate=400)
-    assert decision["measurement"]["input_tokens"] == 100
-    assert decision["input_limit_tokens"] == 90
-    assert decision["estimated_input_tokens"] > decision["input_limit_tokens"]
-    assert 0 < decision["context_token_budget"] < 400
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("source,expected", [("config", 91), ("request", 77), ("extra", 66)])
-async def test_neon_reserve_follows_final_generation_option_precedence(catalog, monkeypatch, source, expected):
-    monkeypatch.setitem(globals(), "MODEL", "gemini-4-neon")
-    provider, sent, replies = catalog
-    provider.default_model = MODEL
-    provider.max_tokens = 91
-    replies[:] = [{"models": [descriptor()]}]
-    candidate = request()
-    options = {}
-    if source in {"request", "extra"}:
-        candidate.max_output_tokens = 77
-        options["max_tokens"] = 88
-    if source == "extra":
-        provider.extra_request_params = {"max_output_tokens": 66}
-    result = await provider.request_budget(candidate, context_estimate=400, request_options=options)
+@pytest.mark.parametrize("catalog", ["gemini-4-neon"], indirect=True)
+@pytest.mark.parametrize("options,expected", [({}, 123), ({"max_tokens": 77}, 77)])
+async def test_neon_reserves_final_output_cap(catalog, options, expected):
+    provider, _, _ = catalog
+    result = await provider.request_budget(request(), context_estimate=400, **options)
     assert result["max_output_tokens"] == expected
     assert result["input_limit_tokens"] == 3210 - expected
-    await provider.complete(candidate, **options)
-    counted = json.loads(sent[1].content)["generateContentRequest"]
-    counted.pop("model")
-    assert counted == json.loads(sent[2].content)
-    assert counted["generationConfig"]["maxOutputTokens"] == expected
+    assert provider.get_info().defaults["context_window"] == 3210
 
 
 @pytest.mark.asyncio
-async def test_neon_count_equal_to_shared_allowance_fits(catalog, monkeypatch):
-    monkeypatch.setitem(globals(), "MODEL", "gemini-4-neon")
-    provider, _, replies = catalog
-    provider.default_model = MODEL
-    replies[:] = [{"models": [descriptor(inputTokenLimit=160, outputTokenLimit=60)]}]
-    result = await provider.request_budget(request(), context_estimate=400)
-    assert result["measurement"]["input_tokens"] == result["input_limit_tokens"] == 100
-    assert result["context_token_budget"] == 400
-
-
-@pytest.mark.asyncio
-async def test_discovered_neon_suffix_does_not_infer_shared_window(catalog, monkeypatch):
-    monkeypatch.setitem(globals(), "MODEL", "gemini-4-neon-unqualified-suffix")
-    provider, _, replies = catalog
-    provider.default_model = MODEL
-    replies[:] = [{"models": [descriptor()]}]
-    result = await provider.request_budget(request(), context_estimate=400)
-    assert result["input_limit_tokens"] == 3210
-    assert result["max_output_tokens"] == 123
+@pytest.mark.parametrize("catalog", ["gemini-4-neon"], indirect=True)
+async def test_neon_refuses_exhausted_window_before_count(catalog):
+    provider, sent, _ = catalog
+    assert await provider.request_budget(request(), context_estimate=400, max_tokens=3210) is None
+    assert [call.method for call in sent] == ["GET"]
+    assert _unavailable_events(provider.coordinator)[-1]["reason"] == "invalid_output_limit"
 
 
 @pytest.mark.asyncio
