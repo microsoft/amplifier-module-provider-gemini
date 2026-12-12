@@ -89,10 +89,11 @@ def model(name, **extra):
     return {"name": name, **extra}
 
 
-def envelope(ids):
+def envelope(ids, *, capabilities=None):
+    caps_by_id = capabilities or {}
     return [
         ModelInfo(id=name, display_name=name, context_window=0,
-                  max_output_tokens=0, capabilities=[], defaults={})
+                  max_output_tokens=0, capabilities=list(caps_by_id.get(name, ())), defaults={})
         for name in sorted(ids)
     ]
 
@@ -269,15 +270,27 @@ async def test_default_discovery_keeps_advertised_gemini_4_models(api_version):
         model(f"models/{name}", supportedGenerationMethods=["generateContent"])
         for name in all_ids
     ]
+    expected_caps = {
+        "gemini-3.5-flash-lite": ["fast", "cheap"],
+        "gemini-3.7-flash": ["fast"],
+        "gemini-3.8-flash": ["fast"],
+        "gemini-4-hydrogen": ["fast"],
+    }
     async with provider_at(
         lambda _: httpx.Response(200, json={"models": records}),
         api_version=api_version,
     ) as (provider, sent):
-        assert await provider.list_models(filters={}) == envelope(all_ids)
-        assert await provider.list_models() == envelope(named_ids + numeric_ids + ["gemini-4-argon-experimental"])
+        assert await provider.list_models(filters={}) == envelope(all_ids, capabilities=expected_caps)
+        assert await provider.list_models() == envelope(
+            named_ids + numeric_ids + ["gemini-4-argon-experimental"],
+            capabilities=expected_caps,
+        )
         assert await provider.list_models(filters={
             "latest_per_tier": True, "exclude": ["gemini-4-neon"],
-        }) == envelope(named_ids[:-1] + numeric_ids + other_ids[1:])
+        }) == envelope(
+            named_ids[:-1] + numeric_ids + other_ids[1:],
+            capabilities=expected_caps,
+        )
         assert len(sent) == 3
 
 
@@ -345,19 +358,132 @@ async def test_malformed_capability_metadata_is_not_invented(metadata):
 
 
 @pytest.mark.asyncio
-async def test_reported_capabilities_only_no_name_guesses():
+async def test_reported_capabilities_only_no_wire_name_guesses():
     records = [
         model("models/gemini-3.8-flash"),
+        model("models/gemini-2.5-pro"),
         model("models/custom", thinking=True, supportedGenerationMethods=["streamGenerateContent"]),
         model("models/gemini-3-pro-image-preview", thinking=False),
     ]
     async with provider_at(lambda _: httpx.Response(200, json={"models": records})) as (provider, _):
         found = {m.id: m for m in await provider.list_models(filters={})}
         assert found["custom"].capabilities == ["streaming", "thinking"]
-        assert found["gemini-3.8-flash"].capabilities == []
+        # Flash models advertise provider-known "fast" tier without inventing
+        # API wire capabilities ("streaming"/"thinking") when omitted.
+        assert found["gemini-3.8-flash"].capabilities == ["fast"]
+        assert found["gemini-2.5-pro"].capabilities == []
         assert found["gemini-3-pro-image-preview"].capabilities == []
         assert all(m.context_window == m.max_output_tokens == 0 for m in found.values())
         assert all(m.defaults == {} for m in found.values())
+
+
+@pytest.mark.asyncio
+async def test_list_models_advertises_fast_and_cheap_capabilities():
+    records = [
+        model(
+            "models/gemini-3.8-flash",
+            thinking=True,
+            supportedGenerationMethods=["generateContent", "streamGenerateContent"],
+        ),
+        model(
+            "models/gemini-3.5-flash",
+            supportedGenerationMethods=["generateContent"],
+        ),
+        model(
+            "models/gemini-3.5-flash-lite",
+            thinking=True,
+            supportedGenerationMethods=["generateContent", "streamGenerateContent"],
+        ),
+        model(
+            "models/gemini-2.5-flash",
+            supportedGenerationMethods=["generateContent"],
+        ),
+        model(
+            "models/gemini-2.5-flash-lite",
+            supportedGenerationMethods=["generateContent"],
+        ),
+        model(
+            "models/gemini-2.5-pro",
+            thinking=True,
+            supportedGenerationMethods=["generateContent", "streamGenerateContent"],
+        ),
+        model(
+            "models/gemini-3.1-pro-preview",
+            supportedGenerationMethods=["generateContent"],
+        ),
+        model(
+            "models/gemini-4-hydrogen",
+            supportedGenerationMethods=["generateContent", "streamGenerateContent"],
+        ),
+        model(
+            "models/gemini-4-neon",
+            supportedGenerationMethods=["generateContent"],
+        ),
+        model(
+            "models/gemini-4-argon",
+            supportedGenerationMethods=["generateContent"],
+        ),
+        model(
+            "models/gemini-4-carbon",
+            supportedGenerationMethods=["generateContent"],
+        ),
+        model(
+            "models/gemini-3.1-flash-image-preview",
+            supportedGenerationMethods=["generateContent"],
+        ),
+        model(
+            "models/gemini-3.5-flash-lite-preview-tts",
+            supportedGenerationMethods=["generateContent"],
+        ),
+        model(
+            "models/gemini-2.0-flash",
+            supportedGenerationMethods=["embedContent"],
+        ),
+    ]
+    async with provider_at(lambda _: httpx.Response(200, json={"models": records})) as (provider, _):
+        found = {m.id: m for m in await provider.list_models(filters={})}
+        assert found["gemini-3.8-flash"].capabilities == ["streaming", "thinking", "fast"]
+        assert found["gemini-3.5-flash"].capabilities == ["fast"]
+        assert found["gemini-3.5-flash-lite"].capabilities == [
+            "streaming",
+            "thinking",
+            "fast",
+            "cheap",
+        ]
+        assert found["gemini-2.5-flash"].capabilities == ["fast"]
+        assert found["gemini-2.5-flash-lite"].capabilities == ["fast", "cheap"]
+        assert found["gemini-4-hydrogen"].capabilities == ["streaming", "fast"]
+        assert found["gemini-2.5-pro"].capabilities == ["streaming", "thinking"]
+        assert found["gemini-3.1-pro-preview"].capabilities == []
+        assert found["gemini-4-neon"].capabilities == []
+        assert found["gemini-4-argon"].capabilities == []
+        assert found["gemini-4-carbon"].capabilities == []
+        assert found["gemini-3.1-flash-image-preview"].capabilities == []
+        assert found["gemini-3.5-flash-lite-preview-tts"].capabilities == []
+        assert found["gemini-2.0-flash"].capabilities == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("isolated_sdk_environment")
+async def test_vertex_publisher_models_advertise_fast_and_cheap_capabilities():
+    records = [
+        model("publishers/google/models/gemini-3.8-flash"),
+        model("publishers/google/models/gemini-3.5-flash-lite"),
+        model("publishers/google/models/gemini-4-hydrogen"),
+        model("publishers/google/models/gemini-4-argon"),
+    ]
+    async with provider_at(
+        lambda _: httpx.Response(200, json={"publisherModels": records}),
+        vertex=True,
+    ) as (provider, _):
+        found = {m.id: m for m in await provider.list_models(filters={})}
+        assert found["publishers/google/models/gemini-3.8-flash"].capabilities == ["fast"]
+        assert found["publishers/google/models/gemini-3.5-flash-lite"].capabilities == [
+            "fast",
+            "cheap",
+        ]
+        assert found["publishers/google/models/gemini-4-hydrogen"].capabilities == ["fast"]
+        assert found["publishers/google/models/gemini-4-argon"].capabilities == []
 
 
 @pytest.mark.asyncio
@@ -736,10 +862,11 @@ async def test_default_projection_is_conservative_and_explicit_list_is_unfiltere
         after = await provider.list_models()
         assert before == after
         assert [item.id for item in before] == ["gemini-1.5-pro-001", "gemini-2.5-flash"]
+        assert before[0].capabilities == []
         assert before[1].display_name == "models/gemini-2.5-flash"
         assert before[1].context_window == 1000
         assert before[1].max_output_tokens == 200
-        assert before[1].capabilities == []
+        assert before[1].capabilities == ["fast"]
         assert before[1].defaults == {}
         assert [item.id for item in discovered] == sorted([
             record["name"].removeprefix("models/") for record in records
