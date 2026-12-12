@@ -49,7 +49,12 @@ from amplifier_core.utils.retry import RetryConfig, retry_with_backoff
 from amplifier_core.utils import redact_secrets
 from amplifier_core.message_models import ChatRequest
 from ._cost import compute_cost
-from ._model_listing import DEFAULT_FILTERS, ModelFilters, selector_schema
+from ._model_listing import (
+    DEFAULT_FILTERS,
+    ModelFilters,
+    selector_schema,
+    tier_capabilities,
+)
 from ._image_input import (
     IMAGE_ERROR,
     IMAGE_MIME_TYPES,
@@ -1882,6 +1887,7 @@ class GeminiProvider:
                 capabilities.append("streaming")
             if model.get("thinking") is True:
                 capabilities.append("thinking")
+            capabilities.extend(tier_capabilities(model))
             models.append(
                 ModelInfo(
                     id=model["id"],

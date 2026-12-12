@@ -23,6 +23,37 @@ _FAMILY = re.compile(
 )
 _MEDIA = re.compile(r"(?:^|[-/])(?:image|video|audio|tts|embedding|imagen|veo)(?:[-/]|$)", re.I)
 _CHAT_METHODS = frozenset({"generateContent", "streamGenerateContent"})
+_SCOPE_PREFIX = re.compile(r"^publishers/google/models/", re.IGNORECASE)
+_FLASH_LITE_TIER = re.compile(r"^gemini-(?:.+-)?flash-lite(?:$|[-/])", re.IGNORECASE)
+_FLASH_TIER = re.compile(r"^gemini-(?:.+-)?flash(?:$|[-/])", re.IGNORECASE)
+_FAST_ELEMENT_TIER = re.compile(r"^gemini-4-hydrogen(?:$|[-/])", re.IGNORECASE)
+
+
+def tier_capabilities(record: Mapping[str, Any]) -> tuple[str, ...]:
+    """Return provider-known speed/cost capability tags for a Gemini chat model.
+
+    Tags only recognized Gemini fast/economy chat tiers:
+    - Flash-Lite models (e.g. ``gemini-3.5-flash-lite``, ``gemini-2.5-flash-lite``):
+      ``("fast", "cheap")``
+    - Flash models (e.g. ``gemini-3.8-flash``, ``gemini-3.5-flash``,
+      ``gemini-2.5-flash``, ``gemini-3-flash-preview``) and ``gemini-4-hydrogen``
+      (Gemini 4's Flash-priced fast tier): ``("fast",)``
+
+    Media/embedding models, records whose ``generation_methods`` explicitly omit
+    chat generation, Pro/flagship models, and unrecognized names return ``()``.
+    """
+    model_id = record["id"]
+    if _MEDIA.search(model_id):
+        return ()
+    methods = record.get("generation_methods")
+    if methods is not None and not _CHAT_METHODS.intersection(methods):
+        return ()
+    bare_id = _SCOPE_PREFIX.sub("", model_id)
+    if _FLASH_LITE_TIER.match(bare_id):
+        return ("fast", "cheap")
+    if _FLASH_TIER.match(bare_id) or _FAST_ELEMENT_TIER.match(bare_id):
+        return ("fast",)
+    return ()
 
 
 def _family(model_id: str):

@@ -5,7 +5,11 @@ from dataclasses import FrozenInstanceError
 import pytest
 
 from amplifier_module_provider_gemini import GeminiProvider
-from amplifier_module_provider_gemini._model_listing import DEFAULT_FILTERS, ModelFilters
+from amplifier_module_provider_gemini._model_listing import (
+    DEFAULT_FILTERS,
+    ModelFilters,
+    tier_capabilities,
+)
 
 
 def selected(ids, filters):
@@ -114,3 +118,38 @@ def test_latest_policy_keeps_future_untiered_chat_records_without_an_id_allowlis
     assert [r["id"] for r in ModelFilters(latest_per_tier=True).select(records)] == [
         "gemini-future-element", "gemini-future-image", "publishers/google/models/future-chat",
     ]
+
+
+@pytest.mark.parametrize("record,expected", [
+    ({"id": "gemini-3.8-flash"}, ("fast",)),
+    ({"id": "gemini-3.5-flash"}, ("fast",)),
+    ({"id": "gemini-2.5-flash"}, ("fast",)),
+    ({"id": "gemini-3-flash-preview"}, ("fast",)),
+    ({"id": "gemini-flash-latest"}, ("fast",)),
+    ({"id": "gemini-3.5-flash-lite"}, ("fast", "cheap")),
+    ({"id": "gemini-2.5-flash-lite"}, ("fast", "cheap")),
+    ({"id": "gemini-3.1-flash-lite-preview"}, ("fast", "cheap")),
+    ({"id": "gemini-flash-lite-latest"}, ("fast", "cheap")),
+    ({"id": "gemini-4-hydrogen"}, ("fast",)),
+    ({"id": "gemini-4-hydrogen-preview"}, ("fast",)),
+    ({"id": "publishers/google/models/gemini-3.7-flash"}, ("fast",)),
+    ({"id": "publishers/google/models/gemini-3.5-flash-lite"}, ("fast", "cheap")),
+    ({"id": "publishers/google/models/gemini-4-hydrogen"}, ("fast",)),
+    ({"id": "gemini-2.5-pro"}, ()),
+    ({"id": "gemini-3.1-pro-preview"}, ()),
+    ({"id": "gemini-4-neon"}, ()),
+    ({"id": "gemini-4-argon"}, ()),
+    ({"id": "gemini-4-carbon"}, ()),
+    ({"id": "gemini-3.1-flash-image-preview"}, ()),
+    ({"id": "gemini-2.5-flash-image"}, ()),
+    ({"id": "gemini-3.5-flash-lite-preview-tts"}, ()),
+    ({"id": "gemini-2.5-flash-native-audio-preview"}, ()),
+    ({"id": "gemini-4-hydrogen-image"}, ()),
+    ({"id": "gemini-3.8-flash", "generation_methods": ["embedContent"]}, ()),
+    ({"id": "gemini-3.8-flash", "generation_methods": []}, ()),
+    ({"id": "gemini-3.8-flash", "generation_methods": ["generateContent"]}, ("fast",)),
+    ({"id": "custom-flash"}, ()),
+    ({"id": "gemini-flashlight"}, ()),
+])
+def test_tier_capabilities(record, expected):
+    assert tier_capabilities(record) == expected
