@@ -3208,7 +3208,7 @@ class GeminiProvider:
                 # The SDK defers the HTTP send until the first anext(). Once
                 # any chunk arrived, preserve the prior exception unchanged,
                 # even without hooks or displayable text (e.g. a heartbeat).
-                if not image_request and not chunk_received:
+                if not chunk_received:
                     with _translate_errors(translate_unknown=False):
                         raise
                 if partial_emitted and hooks_available:
@@ -3271,6 +3271,7 @@ class GeminiProvider:
                     return await _do_complete_streaming()
                 finally:
                     _active_requests -= 1
+        redacted_error: LLMError | None = None
         try:
             if _use_streaming:
                 chat_response = await _do_complete_streaming_guarded()
@@ -3413,12 +3414,16 @@ class GeminiProvider:
                     },
                 )
             if image_request:
-                raise LLMError(
-                    IMAGE_ERROR, provider="gemini",
+                redacted_error = LLMError(
+                    IMAGE_ERROR,
+                    provider="gemini",
                     status_code=getattr(e, "code", None),
                     retryable=getattr(e, "retryable", False),
-                ) from None
-            raise
+                )
+            else:
+                raise
+        if redacted_error is not None:
+            raise redacted_error
     def _convert_to_chat_response(
         self, response, *, model: str = "", diagnostic_echoes: frozenset[str] = frozenset()
     ) -> GeminiChatResponse:
