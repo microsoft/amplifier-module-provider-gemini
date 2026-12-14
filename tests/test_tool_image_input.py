@@ -499,7 +499,8 @@ async def test_existing_native_counter_counts_the_same_tool_pixels(monkeypatch):
 
     monkeypatch.setattr(httpx, "AsyncClient", count_client)
     budget = await p.request_budget(request, context_estimate=1000)
-    assert budget["estimated_input_tokens"] == 123
+    assert budget["measurement"]["input_tokens"] == 123
+    assert budget["estimated_input_tokens"] == 133  # 123 raw + 10 tool-part reserve (2 * 5)
     fr = sent[0]["generateContentRequest"]["contents"][1]["parts"][0][
         "functionResponse"
     ]
