@@ -200,7 +200,7 @@ async def test_failure_matrix(case, expected, streaming):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("case", ["dns", "tls", "sdk_timeout", "unsupported_protocol", "invalid_url", "5xx", "overloaded", "rate_limit", "auth"])
 @pytest.mark.parametrize("streaming", [False, True])
-async def test_retry_count_and_delays_unchanged(case, streaming, monkeypatch):
+async def test_retry_count_and_delays_by_error_class(case, streaming, monkeypatch):
     sleeps = AsyncMock()
     monkeypatch.setattr("amplifier_core.utils.retry.asyncio.sleep", sleeps)
     async with failing_provider(case, streaming, max_retries=2, min_retry_delay=0.01, retry_jitter=False) as p:

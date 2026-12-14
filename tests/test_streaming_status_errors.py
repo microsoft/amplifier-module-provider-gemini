@@ -141,7 +141,8 @@ async def test_stream_status_after_any_chunk_translates_to_provider_unavailable(
                 await p.complete(request())
             assert type(caught.value) is errors.ProviderUnavailableError
             assert caught.value.status_code == 503
-            assert caught.value.retryable is True
+            # Once visible text escaped via llm:stream_block_delta to hooks, do not mark retryable.
+            assert caught.value.retryable is not (with_hooks and case == "text_error")
             assert type(caught.value.__cause__) is sdk_errors.ServerError
             assert len(sends) == 1  # max_retries=0 -> single attempt
             aborted = [payload for name, payload in events if name == "llm:stream_aborted"]
@@ -378,9 +379,227 @@ async def test_mid_stream_sse_503_recovers_via_retry_with_backoff(with_image, ca
     if with_image:
         assert aborted[0]["error"]["msg"] == IMAGE_ERROR
         assert retries[0]["error_message"] == IMAGE_ERROR
+        assert [payload for name, payload in events if name == "llm:stream_block_delta"] == []
         assert "transient secret 503" not in json.dumps(events)
         assert "transient secret 503" not in caplog.text
         assert "bG9jYWw=" not in json.dumps(events)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure_mode", ["sse_503", "chunk_timeout"])
+async def test_visible_text_delta_blocks_automatic_streaming_retry(failure_mode):
+    """Once visible text escapes via llm:stream_block_delta, mid-stream 503/timeout does not replay."""
+    attempts = 0
+
+    class TextThenFailStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b'data: {"candidates":[{"content":{"parts":[{"text":"Answer: "}],"role":"model"}}]}\n\n'
+            if failure_mode == "sse_503":
+                yield b'data: {"error":{"code":503,"message":"unavailable","status":"UNAVAILABLE"}}\n\n'
+            else:
+                await asyncio.sleep(1.0)
+
+    def respond(req):
+        nonlocal attempts
+        attempts += 1
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=TextThenFailStream())
+
+    p = GeminiProvider(
+        api_key="not-a-real-key",
+        config={
+            "use_streaming": True,
+            "max_retries": 2,
+            "min_retry_delay": 0.001,
+            "retry_jitter": False,
+            "max_concurrent_requests": 0,
+            "timeout": 0.05 if failure_mode == "chunk_timeout" else None,
+        },
+    )
+    events = []
+
+    async def emit(name, payload):
+        events.append((name, payload))
+
+    p.coordinator = SimpleNamespace(hooks=SimpleNamespace(emit=emit))
+    expected = errors.ProviderUnavailableError if failure_mode == "sse_503" else errors.LLMTimeoutError
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+        p._client = genai.Client(
+            api_key="not-a-real-key",
+            vertexai=False,
+            http_options=types.HttpOptions(
+                base_url="http://127.0.0.1:9",
+                httpx_async_client=http,
+                retry_options=types.HttpRetryOptions(attempts=1),
+            ),
+        )
+        try:
+            with pytest.raises(expected) as caught:
+                await p.complete(request())
+        finally:
+            await p.close()
+
+    assert type(caught.value) is expected
+    assert caught.value.retryable is False
+    assert attempts == 1
+    assert [payload for name, payload in events if name == "provider:retry"] == []
+    assert len([payload for name, payload in events if name == "llm:stream_aborted"]) == 1
+    deltas = [payload for name, payload in events if name == "llm:stream_block_delta"]
+    assert len(deltas) == 1
+    assert deltas[0]["text"] == "Answer: "
+
+
+@pytest.mark.asyncio
+async def test_already_translated_rate_limit_error_fails_fast_on_streaming(monkeypatch):
+    """Pre-translated RateLimitError with retry_after > max_delay fails fast without sleeping."""
+    sleeps = AsyncMock()
+    monkeypatch.setattr("amplifier_core.utils.retry.asyncio.sleep", sleeps)
+    p = GeminiProvider(
+        api_key="not-a-real-key",
+        config={
+            "use_streaming": True,
+            "max_retries": 2,
+            "max_retry_delay": 60.0,
+            "min_retry_delay": 0.001,
+            "retry_jitter": False,
+            "max_concurrent_requests": 0,
+        },
+    )
+    rate_err = errors.RateLimitError("quota exceeded", provider="gemini", status_code=429, retryable=True, retry_after=120.0)
+    method = AsyncMock(side_effect=rate_err)
+    p._client = SimpleNamespace(aio=SimpleNamespace(models=SimpleNamespace(generate_content_stream=method)))
+
+    with pytest.raises(errors.RateLimitError) as caught:
+        await p.complete(request())
+    assert caught.value is rate_err
+    assert caught.value.retryable is False
+    assert method.await_count == 1
+    sleeps.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_in_stream_400_is_not_retried_and_in_stream_429_retries_and_recovers():
+    """In-stream 400 fails immediately with one abort; in-stream 429 after thinking retries and succeeds."""
+    # Case 1: in-stream 400 after thinking -> no retry
+    calls_400 = 0
+
+    def respond_400(req):
+        nonlocal calls_400
+        calls_400 += 1
+        body = (
+            'data: {"candidates":[{"content":{"parts":[{"text":"think","thought":true}],"role":"model"}}]}\n\n'
+            'data: {"error":{"code":400,"message":"bad request","status":"INVALID_ARGUMENT"}}\n\n'
+        )
+        return httpx.Response(200, text=body, headers={"content-type": "text/event-stream"})
+
+    p = GeminiProvider(
+        api_key="not-a-real-key",
+        config={"use_streaming": True, "max_retries": 2, "min_retry_delay": 0.001, "retry_jitter": False, "max_concurrent_requests": 0},
+    )
+    events_400 = []
+
+    async def emit_400(name, payload):
+        events_400.append((name, payload))
+
+    p.coordinator = SimpleNamespace(hooks=SimpleNamespace(emit=emit_400))
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond_400)) as http:
+        p._client = genai.Client(
+            api_key="not-a-real-key",
+            vertexai=False,
+            http_options=types.HttpOptions(base_url="http://127.0.0.1:9", httpx_async_client=http, retry_options=types.HttpRetryOptions(attempts=1)),
+        )
+        try:
+            with pytest.raises(errors.InvalidRequestError) as caught:
+                await p.complete(request())
+        finally:
+            await p.close()
+    assert calls_400 == 1
+    assert caught.value.retryable is False
+    assert len([d for n, d in events_400 if n == "llm:stream_aborted"]) == 1
+    assert [d for n, d in events_400 if n == "provider:retry"] == []
+
+    # Case 2: in-stream 429 after thinking -> retries and recovers
+    calls_429 = 0
+
+    def respond_429(req):
+        nonlocal calls_429
+        calls_429 += 1
+        if calls_429 == 1:
+            body = (
+                'data: {"candidates":[{"content":{"parts":[{"text":"think","thought":true}],"role":"model"}}]}\n\n'
+                'data: {"error":{"code":429,"message":"rate limited","status":"RESOURCE_EXHAUSTED"}}\n\n'
+            )
+            return httpx.Response(200, text=body, headers={"content-type": "text/event-stream"})
+        body = 'data: {"candidates":[{"content":{"parts":[{"text":"ok after 429"}],"role":"model"},"finishReason":"STOP"}]}\n\n'
+        return httpx.Response(200, text=body, headers={"content-type": "text/event-stream"})
+
+    p2 = GeminiProvider(
+        api_key="not-a-real-key",
+        config={"use_streaming": True, "max_retries": 2, "min_retry_delay": 0.001, "retry_jitter": False, "max_concurrent_requests": 0},
+    )
+    events_429 = []
+
+    async def emit_429(name, payload):
+        events_429.append((name, payload))
+
+    p2.coordinator = SimpleNamespace(hooks=SimpleNamespace(emit=emit_429))
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond_429)) as http:
+        p2._client = genai.Client(
+            api_key="not-a-real-key",
+            vertexai=False,
+            http_options=types.HttpOptions(base_url="http://127.0.0.1:9", httpx_async_client=http, retry_options=types.HttpRetryOptions(attempts=1)),
+        )
+        try:
+            result = await p2.complete(request())
+        finally:
+            await p2.close()
+    assert calls_429 == 2
+    assert result.text == "ok after 429"
+    assert len([d for n, d in events_429 if n == "llm:stream_aborted"]) == 1
+    assert len([d for n, d in events_429 if n == "provider:retry"]) == 1
+
+
+@pytest.mark.asyncio
+async def test_mid_stream_503_exhaustion_after_thinking_emits_expected_counts():
+    """Exhausting max_retries=2 on thinking+SSE-503 emits 3 aborts, 2 retries, and 1 error llm:response."""
+    calls = 0
+
+    def respond(req):
+        nonlocal calls
+        calls += 1
+        body = (
+            'data: {"candidates":[{"content":{"parts":[{"text":"thinking","thought":true}],"role":"model"}}]}\n\n'
+            'data: {"error":{"code":503,"message":"still unavailable","status":"UNAVAILABLE"}}\n\n'
+        )
+        return httpx.Response(200, text=body, headers={"content-type": "text/event-stream"})
+
+    p = GeminiProvider(
+        api_key="not-a-real-key",
+        config={"use_streaming": True, "max_retries": 2, "min_retry_delay": 0.001, "retry_jitter": False, "max_concurrent_requests": 0},
+    )
+    events = []
+
+    async def emit(name, payload):
+        events.append((name, payload))
+
+    p.coordinator = SimpleNamespace(hooks=SimpleNamespace(emit=emit))
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+        p._client = genai.Client(
+            api_key="not-a-real-key",
+            vertexai=False,
+            http_options=types.HttpOptions(base_url="http://127.0.0.1:9", httpx_async_client=http, retry_options=types.HttpRetryOptions(attempts=1)),
+        )
+        try:
+            with pytest.raises(errors.ProviderUnavailableError) as caught:
+                await p.complete(request())
+        finally:
+            await p.close()
+
+    assert calls == 3
+    assert caught.value.status_code == 503
+    assert caught.value.retryable is True
+    assert len([d for n, d in events if n == "llm:stream_aborted"]) == 3
+    assert len([d for n, d in events if n == "provider:retry"]) == 2
+    assert len([d for n, d in events if n == "llm:response" and d.get("status") == "error"]) == 1
 
 
 @pytest.mark.asyncio

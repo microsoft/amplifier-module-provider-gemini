@@ -2922,6 +2922,16 @@ class GeminiProvider:
 
         async def _on_retry(attempt: int, delay: float, error: LLMError):
             """Callback invoked before each retry sleep."""
+            error_msg = error_text(error)
+            logger.warning(
+                "[PROVIDER] Gemini retry %d/%d for %s (%s): %s, sleeping %.2fs",
+                attempt,
+                self._retry_config.max_retries,
+                event_model,
+                type(error).__name__,
+                error_msg,
+                delay,
+            )
             if self.coordinator and hasattr(self.coordinator, "hooks"):
                 await self.coordinator.hooks.emit(
                     PROVIDER_RETRY,
@@ -2932,7 +2942,7 @@ class GeminiProvider:
                         "max_retries": self._retry_config.max_retries,
                         "delay": delay,
                         "error_type": type(error).__name__,
-                        "error_message": error_text(error),
+                        "error_message": error_msg,
                     },
                 )
 
@@ -3017,6 +3027,7 @@ class GeminiProvider:
             current_block_type: str | None = None
             seq: dict[int, int] = {}          # block_index -> next sequence number
             partial_emitted = False
+            public_text_emitted = False
             hooks_available = bool(
                 self.coordinator and hasattr(self.coordinator, "hooks")
             )
@@ -3206,6 +3217,8 @@ class GeminiProvider:
                                         "text": text,
                                     },
                                 )
+                                if current_block_type == "text":
+                                    public_text_emitted = True
                             seq[block_index] += 1
                             partial_emitted = True
                             current_text_buf.append(text)
@@ -3235,13 +3248,14 @@ class GeminiProvider:
                             },
                         },
                     )
-                if isinstance(_exc, LLMError):
-                    _scrub_image_error(_exc)
-                    raise
                 try:
                     with _translate_errors(translate_unknown=False):
                         raise
                 except LLMError as _translated:
+                    if public_text_emitted:
+                        # Visible text has already escaped to streaming consumers
+                        # (which may be append-only). Do not replay automatically.
+                        _translated.retryable = False
                     _scrub_image_error(_translated)
                     raise
 
@@ -3414,9 +3428,7 @@ class GeminiProvider:
                         "error": error_msg,
                     },
                 )
-            if image_request:
-                _scrub_image_error(e)
-                raise
+            _scrub_image_error(e)
             raise
 
         except Exception as e:
