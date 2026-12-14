@@ -12,9 +12,10 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from amplifier_core import ModuleCoordinator
+from amplifier_core.llm_errors import LLMError
 from amplifier_core.message_models import ChatRequest, Message
 
-from amplifier_module_provider_gemini import GeminiProvider
+from amplifier_module_provider_gemini import FunctionCallTruncationError, GeminiProvider
 
 
 pytestmark = pytest.mark.usefixtures("offline_protocol_catalog")
@@ -729,8 +730,69 @@ def test_output_limited_function_arguments_never_become_executable_work():
     provider, coordinator = _make_provider()
     limited = _chunk([_part(function_call=_fc("lookup", {"incomplete": True}))], _make_usage())
     limited.candidates[0].finish_reason = "MAX_TOKENS"
-    with pytest.raises(ValueError, match="function call output reached"):
-        provider._convert_to_chat_response(limited)
+    with pytest.raises(FunctionCallTruncationError, match="function call output reached") as caught:
+        provider._convert_to_chat_response(limited, model="gemini-4-neon")
+    assert isinstance(caught.value, LLMError)
+    assert caught.value.retryable is False
+    assert caught.value.provider == "gemini"
+    assert caught.value.model == "gemini-4-neon"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [False, True])
+async def test_output_limited_function_call_raises_typed_non_retryable_error(streaming):
+    from google.genai import types
+
+    provider, coordinator = _make_provider(
+        {"use_streaming": streaming, "max_retries": 2, "min_retry_delay": 0.001, "retry_jitter": False}
+    )
+    limited = _chunk([_part(function_call=_fc("edit_file", {"path": "a.py"}))], _make_usage())
+    limited.candidates[0].finish_reason = types.FinishReason.MAX_TOKENS
+    provider._client.aio.models.generate_content = AsyncMock(return_value=limited)
+
+    async def stream():
+        yield _chunk([_part(text="Thinking...", thought=True)])
+        yield _chunk([_part(function_call=_fc("edit_file", {"path": "a.py"}))])
+        terminal = _chunk([], _make_usage())
+        terminal.candidates[0].finish_reason = types.FinishReason.MAX_TOKENS
+        yield terminal
+
+    stream_mock = AsyncMock(side_effect=lambda **kwargs: stream())
+    provider._client.aio.models.generate_content_stream = stream_mock
+
+    with pytest.raises(FunctionCallTruncationError, match="function call output reached") as caught:
+        await provider.complete(ChatRequest(messages=[Message(role="user", content="Edit")]))
+    assert caught.value.retryable is False
+    assert caught.value.provider == "gemini"
+    assert _by_name(coordinator, "provider:retry") == []
+    if streaming:
+        assert stream_mock.await_count == 1
+        aborted = _by_name(coordinator, "llm:stream_aborted")
+        assert len(aborted) == 1
+        assert aborted[0]["error"]["type"] == "FunctionCallTruncationError"
+    else:
+        assert provider._client.aio.models.generate_content.await_count == 1
+    error_responses = [e for e in _by_name(coordinator, "llm:response") if e.get("status") == "error"]
+    assert len(error_responses) == 1
+
+
+@pytest.mark.asyncio
+async def test_tool_use_only_stream_error_emits_stream_aborted():
+    """Mid-stream failure after a tool_use block (with no text/thinking) emits llm:stream_aborted."""
+    provider, coordinator = _make_provider({"use_streaming": True, "max_retries": 0})
+
+    async def _gen():
+        yield _chunk([_part(function_call=_fc("edit_file", {"path": "a.py"}))])
+        raise RuntimeError("mid-stream disconnect")
+
+    provider._client.aio.models.generate_content_stream = AsyncMock(return_value=_gen())
+
+    with pytest.raises(RuntimeError, match="mid-stream disconnect"):
+        await provider.complete(ChatRequest(messages=[Message(role="user", content="hi")]))
+
+    aborted = _by_name(coordinator, "llm:stream_aborted")
+    assert len(aborted) == 1
+    assert aborted[0]["error"]["type"] == "RuntimeError"
 
 
 @pytest.mark.asyncio
