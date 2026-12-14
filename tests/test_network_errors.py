@@ -200,7 +200,7 @@ async def test_failure_matrix(case, expected, streaming):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("case", ["dns", "tls", "sdk_timeout", "unsupported_protocol", "invalid_url", "5xx", "overloaded", "rate_limit", "auth"])
 @pytest.mark.parametrize("streaming", [False, True])
-async def test_retry_count_and_delays_unchanged(case, streaming, monkeypatch):
+async def test_retry_count_and_delays_by_error_class(case, streaming, monkeypatch):
     sleeps = AsyncMock()
     monkeypatch.setattr("amplifier_core.utils.retry.asyncio.sleep", sleeps)
     async with failing_provider(case, streaming, max_retries=2, min_retry_delay=0.01, retry_jitter=False) as p:
@@ -209,8 +209,10 @@ async def test_retry_count_and_delays_unchanged(case, streaming, monkeypatch):
         with pytest.raises(Exception):
             await p.complete(request())
     retries = [data for name, data in hooks.events if name == "provider:retry"]
-    assert [data["attempt"] for data in retries] == ([] if streaming or case == "auth" else [1, 2])
-    assert [call.args[0] for call in sleeps.await_args_list] == ([] if streaming or case == "auth" else [0.01, 0.02])
+    streaming_retries = case in {"5xx", "overloaded", "rate_limit"}
+    should_retry = streaming_retries if streaming else case != "auth"
+    assert [data["attempt"] for data in retries] == ([1, 2] if should_retry else [])
+    assert [call.args[0] for call in sleeps.await_args_list] == ([0.01, 0.02] if should_retry else [])
 
 
 @pytest.mark.asyncio

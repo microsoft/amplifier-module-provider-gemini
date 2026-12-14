@@ -3,7 +3,7 @@ Gemini provider module for Amplifier.
 Integrates with Google's Gemini API.
 """
 
-__all__ = ["mount", "GeminiProvider"]
+__all__ = ["FunctionCallTruncationError", "GeminiProvider", "mount"]
 
 # Amplifier module metadata
 __amplifier_module_type__ = "provider"
@@ -96,6 +96,19 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 _SESSION_MEDIA_CAPABILITY = "experimental.media.v1"
+
+
+class FunctionCallTruncationError(LLMError):
+    """Truncated function call arguments must never become executable work."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        provider: str | None = None,
+        model: str | None = None,
+    ) -> None:
+        super().__init__(message, provider=provider, model=model, retryable=False)
 
 # ---------------------------------------------------------------------------
 # Teardown hard bound (see GeminiProvider.close)
@@ -2886,18 +2899,39 @@ class GeminiProvider:
                     retryable=True,
                 ) from e
 
+        def _scrub_image_error(exc: LLMError) -> None:
+            if image_request:
+                exc.args = (IMAGE_ERROR,)
+                exc.model = diagnostic_copy(exc.model, diagnostic_echoes)
+                exc.__cause__ = None
+                exc.__context__ = None
+
         async def _do_complete():
             """Single API call attempt with SDK → kernel error translation."""
-            with _translate_errors():
-                return await asyncio.wait_for(
-                    transport_client().aio.models.generate_content(
-                        model=model, contents=all_messages, config=config
-                    ),
-                    timeout=self.timeout,
-                )
+            try:
+                with _translate_errors():
+                    return await asyncio.wait_for(
+                        transport_client().aio.models.generate_content(
+                            model=model, contents=all_messages, config=config
+                        ),
+                        timeout=self.timeout,
+                    )
+            except LLMError as _translated:
+                _scrub_image_error(_translated)
+                raise
 
         async def _on_retry(attempt: int, delay: float, error: LLMError):
             """Callback invoked before each retry sleep."""
+            error_msg = error_text(error)
+            logger.warning(
+                "[PROVIDER] Gemini retry %d/%d for %s (%s): %s, sleeping %.2fs",
+                attempt,
+                self._retry_config.max_retries,
+                event_model,
+                type(error).__name__,
+                error_msg,
+                delay,
+            )
             if self.coordinator and hasattr(self.coordinator, "hooks"):
                 await self.coordinator.hooks.emit(
                     PROVIDER_RETRY,
@@ -2908,7 +2942,7 @@ class GeminiProvider:
                         "max_retries": self._retry_config.max_retries,
                         "delay": delay,
                         "error_type": type(error).__name__,
-                        "error_message": error_text(error),
+                        "error_message": error_msg,
                     },
                 )
 
@@ -2993,7 +3027,7 @@ class GeminiProvider:
             current_block_type: str | None = None
             seq: dict[int, int] = {}          # block_index -> next sequence number
             partial_emitted = False
-            chunk_received = False
+            public_text_emitted = False
             hooks_available = bool(
                 self.coordinator and hasattr(self.coordinator, "hooks")
             )
@@ -3089,7 +3123,6 @@ class GeminiProvider:
                             retryable=True,
                         ) from _te
 
-                    chunk_received = True
                     # Capture usage (present only on the final chunk)
                     _um = getattr(chunk, "usage_metadata", None)
                     if _um:
@@ -3143,6 +3176,7 @@ class GeminiProvider:
                             fc = part.function_call
                             await _close_block()
                             await _open_block("tool_use", name=fc.name)
+                            partial_emitted = True
                             # Accumulate for final response assembly
                             _tc_sig = getattr(part, "thought_signature", None)
                             collected_parts.append(
@@ -3183,6 +3217,8 @@ class GeminiProvider:
                                         "text": text,
                                     },
                                 )
+                                if current_block_type == "text":
+                                    public_text_emitted = True
                             seq[block_index] += 1
                             partial_emitted = True
                             current_text_buf.append(text)
@@ -3200,17 +3236,7 @@ class GeminiProvider:
                     _synth, model=model, diagnostic_echoes=diagnostic_echoes
                 )
 
-            except LLMTimeoutError:
-                raise
-            except LLMError:
-                raise
             except Exception as _exc:
-                # The SDK defers the HTTP send until the first anext(). Once
-                # any chunk arrived, preserve the prior exception unchanged,
-                # even without hooks or displayable text (e.g. a heartbeat).
-                if not chunk_received:
-                    with _translate_errors(translate_unknown=False):
-                        raise
                 if partial_emitted and hooks_available:
                     await self.coordinator.hooks.emit(
                         "llm:stream_aborted",
@@ -3222,7 +3248,16 @@ class GeminiProvider:
                             },
                         },
                     )
-                raise
+                try:
+                    with _translate_errors(translate_unknown=False):
+                        raise
+                except LLMError as _translated:
+                    if public_text_emitted:
+                        # Visible text has already escaped to streaming consumers
+                        # (which may be append-only). Do not replay automatically.
+                        _translated.retryable = False
+                    _scrub_image_error(_translated)
+                    raise
 
         async def _do_complete_streaming_guarded():
             """Semaphore-gated streaming wrapper.
@@ -3274,7 +3309,11 @@ class GeminiProvider:
         redacted_error: LLMError | None = None
         try:
             if _use_streaming:
-                chat_response = await _do_complete_streaming_guarded()
+                chat_response = await retry_with_backoff(
+                    _do_complete_streaming_guarded,
+                    self._retry_config,
+                    on_retry=_on_retry,
+                )
             else:
                 response = await retry_with_backoff(
                     _do_complete_guarded,
@@ -3389,12 +3428,7 @@ class GeminiProvider:
                         "error": error_msg,
                     },
                 )
-            if image_request:
-                e.args = (IMAGE_ERROR,)
-                e.model = diagnostic_copy(e.model, diagnostic_echoes)
-                e.__cause__ = None
-                e.__context__ = None
-                raise e from None
+            _scrub_image_error(e)
             raise
 
         except Exception as e:
@@ -3697,7 +3731,11 @@ class GeminiProvider:
             # A capped function call may contain structurally valid but partial
             # arguments. It must not become executable work. Keep the measured
             # usage above; do not fabricate missing arguments or auto-continue.
-            raise ValueError("Gemini function call output reached its output limit")
+            raise FunctionCallTruncationError(
+                "Gemini function call output reached its output limit",
+                provider=self.name,
+                model=model or None,
+            )
 
         return GeminiChatResponse(
             content=content_blocks,

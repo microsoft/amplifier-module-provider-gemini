@@ -99,7 +99,8 @@ async def test_image_main_retry_count_and_class(streaming, failure, monkeypatch)
             await p._complete_chat_request(image, validate_media=lambda stage: None)
         expected = errors.LLMTimeoutError if failure == "module_timeout" else errors.LLMError
         assert type(caught.value) is expected
-        # main's asyncio deadline handler is retryable in BOTH modes; a raw
-        # streaming image connection error is the nonretryable base class.
+        # asyncio deadline handler is retryable in BOTH modes (and retried by
+        # retry_with_backoff); a raw streaming image connection error stays the
+        # nonretryable base class with a single attempt.
         assert caught.value.retryable is (failure == "module_timeout" or not streaming)
-        assert len(calls) == (1 if streaming else 3)
+        assert len(calls) == (3 if (failure == "module_timeout" or not streaming) else 1)
