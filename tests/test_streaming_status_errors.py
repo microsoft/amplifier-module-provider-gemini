@@ -13,6 +13,7 @@ from google import genai
 from google.genai import errors as sdk_errors, types
 
 from amplifier_module_provider_gemini import GeminiProvider
+from amplifier_module_provider_gemini._image_input import IMAGE_ERROR
 
 
 pytestmark = pytest.mark.usefixtures("offline_protocol_catalog")
@@ -172,23 +173,117 @@ async def test_sdk_and_module_retries_keep_their_counts(streaming, backend):
             assert len(sends) == (2 if streaming else 6)
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("streaming", [False, True])
-@pytest.mark.parametrize("code", [401, 429, 503])
-async def test_image_status_keeps_main_class_and_retryable(streaming, code):
-    image = ChatRequest(messages=[Message(role="user", content=[ImageBlock(source={
+def image_request():
+    return ChatRequest(messages=[Message(role="user", content=[ImageBlock(source={
         "type": "base64", "media_type": "image/png", "data": "bG9jYWw=",
     })])])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize("status,expected", STATUS.items())
+async def test_image_status_matches_non_streaming_class_and_retryable(streaming, status, expected):
     p = GeminiProvider(api_key="not-a-real-key", config={"use_streaming": streaming, "max_retries": 0})
-    original = (sdk_errors.ServerError if code >= 500 else sdk_errors.ClientError)(code, {"error": {"message": "private"}})
+    original = (sdk_errors.ServerError if status >= 500 else sdk_errors.ClientError)(
+        status, {"error": {"message": "private"}},
+    )
     method = "generate_content_stream" if streaming else "generate_content"
     p._client = SimpleNamespace(aio=SimpleNamespace(models=SimpleNamespace(**{method: AsyncMock(side_effect=original)})))
     # An injected fake has no SDK route. This test reaches only the private
     # translator; public media admission remains covered by the media tests.
     p._client_uses_canonical_developer_route = True
     p._count_route_client = p._client
-    with pytest.raises(errors.LLMError) as caught:
-        await p._complete_chat_request(image, validate_media=lambda stage: None)
-    assert type(caught.value) is (errors.LLMError if streaming else STATUS[code])
-    assert caught.value.retryable is (not streaming and code != 401)
+    with pytest.raises(expected) as caught:
+        await p._complete_chat_request(image_request(), validate_media=lambda stage: None)
+    assert type(caught.value) is expected
+    assert caught.value.status_code == status
+    assert caught.value.retryable is (status == 429 or status >= 500)
+    assert str(caught.value) == IMAGE_ERROR
     assert "private" not in str(caught.value)
+    assert caught.value.__cause__ is None
+    assert caught.value.__context__ is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("backend", ["aiohttp", "httpx"])
+@pytest.mark.parametrize("status,expected", [
+    (400, errors.InvalidRequestError),
+    (429, errors.RateLimitError),
+    (503, errors.ProviderUnavailableError),
+])
+async def test_image_stream_first_anext_status_error_translates_and_redacts(backend, status, expected, caplog):
+    async with endpoint(status) as (url, sends):
+        async with provider(url, True, backend) as p:
+            events = []
+
+            async def emit(name, payload):
+                events.append((name, payload))
+
+            p.coordinator = SimpleNamespace(hooks=SimpleNamespace(emit=emit))
+            p._client_uses_canonical_developer_route = True
+            p._count_route_client = p._client
+            with pytest.raises(expected) as caught:
+                await p._complete_chat_request(image_request(), validate_media=lambda stage: None)
+            assert type(caught.value) is expected
+            assert caught.value.status_code == status
+            assert caught.value.retryable is (status in (429, 503))
+            assert str(caught.value) == IMAGE_ERROR
+            assert "local error" not in str(caught.value)
+            assert "bG9jYWw=" not in str(caught.value)
+            assert caught.value.__cause__ is None
+            assert caught.value.__context__ is None
+            assert len(sends) == 1
+            if status in (429, 503):
+                assert caught.value.retry_after == 0
+            error_events = [payload for name, payload in events if name == "llm:response" and payload.get("status") == "error"]
+            assert len(error_events) == 1
+            assert error_events[0]["error"] == IMAGE_ERROR
+            assert "local error" not in caplog.text
+            assert "bG9jYWw=" not in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("backend", ["aiohttp", "httpx"])
+@pytest.mark.parametrize("case", ["first_error", "heartbeat_error", "text_error"])
+async def test_image_stream_status_after_any_chunk_stays_non_retryable(backend, case):
+    async with endpoint(case) as (url, sends):
+        async with provider(url, True, backend) as p:
+            p.coordinator = SimpleNamespace(hooks=SimpleNamespace(emit=AsyncMock()))
+            p._client_uses_canonical_developer_route = True
+            p._count_route_client = p._client
+            expected = errors.ProviderUnavailableError if case == "first_error" else errors.LLMError
+            with pytest.raises(expected) as caught:
+                await p._complete_chat_request(image_request(), validate_media=lambda stage: None)
+            assert type(caught.value) is expected
+            assert caught.value.status_code == 503
+            assert caught.value.retryable is (case == "first_error")
+            assert str(caught.value) == IMAGE_ERROR
+            assert "local unavailable" not in str(caught.value)
+            assert caught.value.__cause__ is None
+            assert caught.value.__context__ is None
+            assert len(sends) == 1
+
+
+@pytest.mark.asyncio
+async def test_image_stream_rate_limit_respects_retry_after_fail_fast():
+    p = GeminiProvider(
+        api_key="not-a-real-key",
+        config={"use_streaming": True, "max_retries": 0, "max_retry_delay": 60},
+    )
+    original = sdk_errors.ClientError(429, {"error": {"message": "private quota"}})
+    original.response = SimpleNamespace(headers={"Retry-After": "120"})
+    p._client = SimpleNamespace(
+        aio=SimpleNamespace(models=SimpleNamespace(generate_content_stream=AsyncMock(side_effect=original)))
+    )
+    p._client_uses_canonical_developer_route = True
+    p._count_route_client = p._client
+    with pytest.raises(errors.RateLimitError) as caught:
+        await p._complete_chat_request(image_request(), validate_media=lambda stage: None)
+    assert type(caught.value) is errors.RateLimitError
+    assert caught.value.status_code == 429
+    assert caught.value.retry_after == 120.0
+    assert caught.value.retryable is False
+    assert str(caught.value) == IMAGE_ERROR
+    assert "private" not in str(caught.value)
+    assert caught.value.__cause__ is None
+    assert caught.value.__context__ is None
