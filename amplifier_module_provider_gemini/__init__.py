@@ -201,7 +201,7 @@ class _GeminiRequestPlan:
 _TOOL_PART_COUNT_RESERVE = 5
 
 _OVERFLOW_LIMIT_THEN_INPUT_RE = re.compile(
-    r"maximum\s+(?:number\s+of\s+)?tokens\s+allowed\s*\((\d+)\).*?input token count\s*[:=]\s*(\d+)",
+    r"maximum\s+(?:number\s+of\s+)?tokens\s+allowed\s*\((\d+)\).{0,200}?input token count\s*[:=]\s*(\d+)",
     re.IGNORECASE | re.DOTALL,
 )
 _OVERFLOW_INPUT_THEN_LIMIT_RE = re.compile(
@@ -266,16 +266,20 @@ def _fingerprint_json(value: Any) -> str | None:
     try:
         serialized = json.dumps(value, sort_keys=True, ensure_ascii=False, allow_nan=False)
         encoded = serialized.encode("utf-8")
-    except (TypeError, ValueError, UnicodeError):
+    except Exception:
         return None
     return hashlib.sha256(encoded).hexdigest()
 
 
 def _fingerprint_request(request: ChatRequest) -> str | None:
-    """Best-effort immutable fingerprint of a ChatRequest; never breaks normal calls."""
+    """Best-effort immutable fingerprint of a ChatRequest; never breaks normal calls.
+
+    Excludes ``metadata`` because caller metadata is never sent on the Gemini wire
+    and may hold opaque objects or lazy iterators.
+    """
     try:
-        dumped = request.model_dump(mode="json")
-    except (TypeError, ValueError, UnicodeError):
+        dumped = request.model_dump(mode="json", exclude={"metadata"})
+    except Exception:
         return None
     return _fingerprint_json(dumped)
 
@@ -3012,14 +3016,15 @@ class GeminiProvider:
                         # Sub-classify 4xx by message body
                         raw_msg = str(e).lower()
                         if _is_context_length_message(raw_msg):
-                            raise _attach_overflow_feedback(
-                                ContextLengthError(
-                                    error_msg,
-                                    provider="gemini",
-                                    status_code=getattr(e, "status_code", 400),
-                                ),
-                                e,
-                            ) from e
+                            http_status = code if isinstance(code, int) else getattr(e, "status_code", None)
+                            ctx_err = ContextLengthError(
+                                error_msg,
+                                provider="gemini",
+                                status_code=http_status if isinstance(http_status, int) else 400,
+                            )
+                            if http_status == 400:
+                                _attach_overflow_feedback(ctx_err, e)
+                            raise ctx_err from e
                         if (
                             "content filter" in raw_msg
                             or "safety" in raw_msg

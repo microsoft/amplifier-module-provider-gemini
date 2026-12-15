@@ -450,7 +450,7 @@ async def test_recover_context_overflow_refused_after_visible_stream_text_emitte
 
 @pytest.mark.asyncio
 async def test_recover_context_overflow_survives_missing_tool_result_repair() -> None:
-    """Missing-tool-result repair must not mutate the original request witness."""
+    """Missing-tool-result repair must stay aligned with the overflow fingerprint."""
     provider = _neon_provider(use_streaming=False)
     _install_failing_client(provider, _overflow_client_error(), streaming=False)
     request = ChatRequest(
@@ -532,4 +532,67 @@ async def test_google_api_core_invalid_argument_overflow_path() -> None:
     )
     assert decision is not None
     assert decision["estimated_input_tokens"] == 1_051_102
+
+
+@pytest.mark.asyncio
+async def test_complete_does_not_execute_or_break_on_throwing_metadata_iterator() -> None:
+    """Fingerprinting excludes metadata so lazy or throwing iterators never break complete()."""
+    provider = _neon_provider(use_streaming=False)
+    _install_failing_client(provider, _overflow_client_error(), streaming=False)
+
+    def _exploding_gen():
+        raise RuntimeError("metadata iterator must not be evaluated")
+        yield "never"  # pragma: no cover
+
+    request = ChatRequest(
+        messages=[Message(role="user", content="Status check")],
+        max_output_tokens=1_000,
+        metadata={"lazy": _exploding_gen()},
+    )
+
+    with pytest.raises(ContextLengthError) as caught:
+        await provider.complete(request)
+
+    # Request reached the provider and overflow recovery still works cleanly.
+    decision = provider.recover_context_overflow(
+        request, caught.value, context_estimate=850_000
+    )
+    assert decision is not None
+    assert decision["estimated_input_tokens"] == 1_051_102
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status_code", [404, 413])
+async def test_non_400_client_error_does_not_attach_overflow_recovery_feedback(
+    status_code: int,
+) -> None:
+    """Only HTTP 400 ClientError attaches automatic overflow recovery feedback."""
+    provider = _neon_provider(use_streaming=False)
+    err = genai_errors.ClientError(
+        status_code,
+        {
+            "error": {
+                "code": status_code,
+                "message": (
+                    "The input token count exceeds the maximum number of tokens allowed "
+                    "(1048576); input token count: 1051102."
+                ),
+            }
+        },
+        None,
+    )
+    _install_failing_client(provider, err, streaming=False)
+    request = ChatRequest(
+        messages=[Message(role="user", content="Status check")],
+        max_output_tokens=1_000,
+    )
+
+    with pytest.raises(ContextLengthError) as caught:
+        await provider.complete(request)
+
+    assert caught.value.status_code == status_code
+    assert (
+        provider.recover_context_overflow(request, caught.value, context_estimate=850_000)
+        is None
+    )
     assert decision["input_limit_tokens"] == 1_047_576
