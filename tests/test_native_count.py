@@ -338,7 +338,7 @@ async def test_request_budget_posts_full_request_and_keeps_input_limit_raw(
     decision = await provider.request_budget(_request(), context_estimate=400)
 
     assert decision == {
-        "estimated_input_tokens": 100,
+        "estimated_input_tokens": 110,  # 100 raw + 10 tool-part framing reserve (2 parts * 5)
         "input_limit_tokens": 1_048_576,
         "context_token_budget": 400,
         "max_output_tokens": 321,
@@ -814,7 +814,7 @@ async def test_http_options_gate_count_advertisement_and_dispatch_for_all_reques
     assert len(sent) == int(counting_available)
     if counting_available:
         assert decision is not None
-        assert decision["estimated_input_tokens"] == 100
+        assert decision["estimated_input_tokens"] == (110 if with_image else 100)
         assert decision["measurement"] == {
             "kind": "provider_count",
             "source": "gemini.developer.countTokens",
@@ -1126,7 +1126,8 @@ async def test_failing_diagnostic_hook_does_not_spoil_a_successful_count(
 
     decision = await provider.request_budget(_request(), context_estimate=400)
     assert decision is not None
-    assert decision["estimated_input_tokens"] == 100
+    assert decision["estimated_input_tokens"] == 110
+    assert decision["measurement"]["input_tokens"] == 100
 
 
 @pytest.mark.asyncio

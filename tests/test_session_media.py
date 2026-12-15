@@ -155,7 +155,8 @@ def rig(monkeypatch):
 async def _invoke(rig, request, operation):
     if operation == "budget":
         result = await rig.provider.request_budget(request, context_estimate=100)
-        assert result["estimated_input_tokens"] == 12
+        assert result["measurement"]["input_tokens"] == 12
+        assert result["estimated_input_tokens"] >= 12
     else:
         rig.provider.use_streaming = operation == "stream"
         result = await rig.provider.complete(request)

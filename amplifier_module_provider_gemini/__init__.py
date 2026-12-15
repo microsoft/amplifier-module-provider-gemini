@@ -11,6 +11,7 @@ __amplifier_module_type__ = "provider"
 import asyncio
 import base64
 import difflib
+import hashlib
 import math
 from collections import defaultdict
 from collections.abc import Callable, Mapping
@@ -190,6 +191,136 @@ class _GeminiRequestPlan:
     contents: list[dict[str, Any]]
     config: Any
     count_unsupported_reason: str | None
+
+
+# Empirical measurements on Gemini Developer API (gemini-4-neon) show
+# generateContent bills 8 more input tokens per functionCall/functionResponse
+# pair than developer.countTokens on byte-identical wire JSON. Adding 5 tokens
+# per tool part (10 per pair) prevents preflight from admitting requests that
+# generateContent will reject, while adding 0 to tool-free requests.
+_TOOL_PART_COUNT_RESERVE = 5
+
+_OVERFLOW_LIMIT_THEN_INPUT_RE = re.compile(
+    r"maximum\s+(?:number\s+of\s+)?tokens\s+allowed\s*\((\d+)\).{0,200}?input token count\s*[:=]\s*(\d+)",
+    re.IGNORECASE | re.DOTALL,
+)
+_OVERFLOW_INPUT_THEN_LIMIT_RE = re.compile(
+    r"input token count\s*(?:[:=]|\()\s*(\d+)\)?\s*exceeds\s+(?:the\s+)?maximum\s+(?:number\s+of\s+)?tokens\s+allowed\s*\((\d+)\)",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def _count_tool_part_reserve(contents: list[dict[str, Any]]) -> int:
+    """Return conservative token overhead for functionCall/functionResponse parts."""
+    tool_parts = 0
+    for content in contents:
+        if not isinstance(content, dict):
+            continue
+        parts = content.get("parts")
+        if not isinstance(parts, list):
+            continue
+        for part in parts:
+            if not isinstance(part, dict):
+                continue
+            if (
+                "function_call" in part
+                or "functionCall" in part
+                or "function_response" in part
+                or "functionResponse" in part
+            ):
+                tool_parts += 1
+    return tool_parts * _TOOL_PART_COUNT_RESERVE
+
+
+def _is_context_length_message(raw_msg: str) -> bool:
+    """Return True when a Gemini 400 error text reports context/token overflow."""
+    lower = raw_msg.lower()
+    return (
+        "context length" in lower
+        or "too many tokens" in lower
+        or "token limit" in lower
+        or (
+            "exceeds" in lower
+            and ("token" in lower or "context" in lower or "length" in lower)
+        )
+    )
+
+
+def _parse_context_overflow_counts(raw_msg: str) -> tuple[int, int] | None:
+    """Extract (actual_input_tokens, limit_tokens) from a Gemini 400 overflow error."""
+    if not raw_msg:
+        return None
+    match = _OVERFLOW_LIMIT_THEN_INPUT_RE.search(raw_msg)
+    if match is not None:
+        limit, actual = int(match.group(1)), int(match.group(2))
+        return (actual, limit) if actual > limit > 0 else None
+    match = _OVERFLOW_INPUT_THEN_LIMIT_RE.search(raw_msg)
+    if match is not None:
+        actual, limit = int(match.group(1)), int(match.group(2))
+        return (actual, limit) if actual > limit > 0 else None
+    return None
+
+
+def _fingerprint_json(value: Any) -> str | None:
+    """Stable SHA-256 fingerprint for one-shot overflow feedback verification."""
+    try:
+        serialized = json.dumps(value, sort_keys=True, ensure_ascii=False, allow_nan=False)
+        encoded = serialized.encode("utf-8")
+    except Exception:
+        return None
+    return hashlib.sha256(encoded).hexdigest()
+
+
+_WIRE_REQUEST_METADATA_KEYS = ("thinking_budget", "include_thoughts")
+
+
+def _fingerprint_request(request: ChatRequest) -> str | None:
+    """Best-effort immutable fingerprint of wire-relevant ChatRequest fields.
+
+    Excludes arbitrary caller metadata on both the request and nested messages
+    (which may hold opaque objects or lazy iterators) while explicitly hashing
+    the metadata keys that influence Gemini request configuration or media
+    witness identity.
+    """
+    try:
+        dumped = request.model_dump(
+            mode="json",
+            exclude={"metadata": True, "messages": {"__all__": {"metadata"}}},
+        )
+        req_meta = request.metadata if isinstance(request.metadata, dict) else {}
+        wire_req_meta = {
+            k: req_meta[k] for k in _WIRE_REQUEST_METADATA_KEYS if k in req_meta
+        }
+        wire_msg_meta = [
+            msg.metadata[_SESSION_MEDIA_CAPABILITY]
+            if isinstance(getattr(msg, "metadata", None), dict)
+            and _SESSION_MEDIA_CAPABILITY in msg.metadata
+            else None
+            for msg in request.messages
+        ]
+    except Exception:
+        return None
+    return _fingerprint_json(
+        {
+            "request": dumped,
+            "request_metadata": wire_req_meta,
+            "message_media_metadata": wire_msg_meta,
+        }
+    )
+
+
+@dataclass
+class _GeminiOverflowFeedback:
+    """One-shot, provider-private evidence for a rejected oversized request."""
+
+    owner: object
+    request: ChatRequest
+    request_fingerprint: str
+    options_fingerprint: str
+    actual_input_tokens: int
+    input_limit_tokens: int
+    max_output_tokens: int | None
+    consumed: bool = False
 
 
 # GenerateContentConfig has local controls that do not reach the Developer REST
@@ -1154,6 +1285,7 @@ class GeminiProvider:
         self._model_metadata: dict[str, dict[str, Any]] | None = None
         self._model_metadata_error: LLMError | None = None
         self._model_metadata_lock = asyncio.Lock()
+        self._overflow_feedback_owner = object()
         self._add_cost = (
             add_cost if add_cost is not None else lambda cost, model=None: None
         )
@@ -2085,6 +2217,8 @@ class GeminiProvider:
 
         # VALIDATE AND REPAIR: Check for missing tool results (backup safety net)
         missing = self._repair_missing_tool_results(planned_request, record_repairs=not managed)
+        overflow_request_fp = _fingerprint_request(request)
+        overflow_options_fp = _fingerprint_json(kwargs)
         if missing:
             logger.warning(
                 f"[PROVIDER] Gemini: Detected {len(missing)} missing tool result(s). "
@@ -2104,7 +2238,12 @@ class GeminiProvider:
                 )
 
         return await self._complete_chat_request(
-            planned_request, validate_media=validate_media, **kwargs
+            planned_request,
+            validate_media=validate_media,
+            _overflow_request=request,
+            _overflow_request_fingerprint=overflow_request_fp,
+            _overflow_options_fingerprint=overflow_options_fp,
+            **kwargs,
         )
 
     def _resolve_thinking_config(
@@ -2601,17 +2740,18 @@ class GeminiProvider:
         input_limit = limits.context_window
         if shared_window:
             input_limit -= max_output_tokens
-        if count <= input_limit:
+        estimated = count + _count_tool_part_reserve(plan.contents)
+        if estimated <= input_limit:
             target = context_estimate
         elif context_estimate <= 0:
             target = 0
         else:
             target = min(
                 context_estimate - 1,
-                max(1, math.floor(context_estimate * input_limit / count) - 1),
+                max(1, math.floor(context_estimate * input_limit / estimated) - 1),
             )
         return {
-            "estimated_input_tokens": count,
+            "estimated_input_tokens": estimated,
             "input_limit_tokens": input_limit,
             "context_token_budget": target,
             "max_output_tokens": max_output_tokens,
@@ -2622,8 +2762,66 @@ class GeminiProvider:
             },
         }
 
+    def recover_context_overflow(
+        self,
+        failed_request: ChatRequest,
+        error: ContextLengthError,
+        *,
+        context_estimate: int,
+        request_options: Mapping[str, Any] | None = None,
+    ) -> dict[str, int] | None:
+        """Consume matching private server feedback to request one smaller retry."""
+        feedback = getattr(error, "_gemini_overflow_feedback", None)
+        if (
+            not isinstance(feedback, _GeminiOverflowFeedback)
+            or feedback.owner is not self._overflow_feedback_owner
+            or failed_request is not feedback.request
+            or feedback.consumed
+            or isinstance(context_estimate, bool)
+            or not isinstance(context_estimate, int)
+            or context_estimate <= 0
+        ):
+            return None
+        feedback.consumed = True
+        if _fingerprint_request(failed_request) != feedback.request_fingerprint:
+            return None
+        merged_options = self._merge_request_options(request_options, {})
+        if _fingerprint_json(merged_options) != feedback.options_fingerprint:
+            return None
+        effective_limit = feedback.input_limit_tokens
+        safety_reserve = min(4096, effective_limit // 10)
+        safe_limit = max(1, effective_limit - safety_reserve)
+        target = min(
+            context_estimate - 1,
+            max(
+                0,
+                math.floor(context_estimate * safe_limit / feedback.actual_input_tokens) - 1,
+            ),
+        )
+        if target <= 0:
+            return None
+        decision: dict[str, int] = {
+            "estimated_input_tokens": feedback.actual_input_tokens,
+            "input_limit_tokens": effective_limit,
+            "context_token_budget": target,
+        }
+        if (
+            isinstance(feedback.max_output_tokens, int)
+            and not isinstance(feedback.max_output_tokens, bool)
+            and feedback.max_output_tokens > 0
+        ):
+            decision["max_output_tokens"] = feedback.max_output_tokens
+        return decision
+
     async def _complete_chat_request(
-        self, request: ChatRequest, *, validate_media, **kwargs
+        self,
+        request: ChatRequest,
+        *,
+        validate_media,
+        _overflow_request: ChatRequest | None = None,
+        _overflow_request_fingerprint: str | None = None,
+        _overflow_options_fingerprint: str | None = None,
+        **kwargs,
     ) -> ChatResponse:
         """
         Handle ChatRequest format with developer message conversion.
@@ -2706,6 +2904,71 @@ class GeminiProvider:
                 )
             return client
 
+        def _attach_overflow_feedback(
+            exc: ContextLengthError, raw_error: Exception
+        ) -> ContextLengthError:
+            counts = None
+            raw_message = getattr(raw_error, "message", None)
+            if isinstance(raw_message, str) and raw_message:
+                counts = _parse_context_overflow_counts(raw_message)
+            if counts is None:
+                raw_details = getattr(raw_error, "details", None)
+                if raw_details is not None:
+                    try:
+                        raw_source = json.dumps(raw_details)
+                    except (TypeError, ValueError):
+                        raw_source = str(raw_error)
+                    counts = _parse_context_overflow_counts(raw_source)
+            if counts is None:
+                counts = _parse_context_overflow_counts(str(raw_error))
+            if counts is None:
+                return exc
+            actual_input, parsed_limit = counts
+            model_limits = self._model_limits(model)
+            if (
+                model_limits is not None
+                and model_limits.context_window > 0
+                and parsed_limit != model_limits.context_window
+            ):
+                return exc
+            effective_limit = parsed_limit
+            output_cap = (
+                max_tokens
+                if isinstance(max_tokens, int)
+                and not isinstance(max_tokens, bool)
+                and max_tokens > 0
+                else None
+            )
+            if (
+                model == "gemini-4-neon"
+                and output_cap is not None
+                and output_cap < parsed_limit
+            ):
+                effective_limit = parsed_limit - output_cap
+            if actual_input <= effective_limit or effective_limit <= 0:
+                return exc
+            # Expose validated numeric-only counts on the translated exception
+            # (never prompt/image content) so host diagnostics can surface the
+            # real rejected request size without inspecting private state.
+            exc.context_input_tokens = actual_input  # type: ignore[attr-defined]
+            exc.context_input_limit = effective_limit  # type: ignore[attr-defined]
+            if (
+                _overflow_request is None
+                or _overflow_request_fingerprint is None
+                or _overflow_options_fingerprint is None
+            ):
+                return exc
+            exc._gemini_overflow_feedback = _GeminiOverflowFeedback(  # type: ignore[attr-defined]
+                owner=self._overflow_feedback_owner,
+                request=_overflow_request,
+                request_fingerprint=_overflow_request_fingerprint,
+                options_fingerprint=_overflow_options_fingerprint,
+                actual_input_tokens=actual_input,
+                input_limit_tokens=effective_limit,
+                max_output_tokens=output_cap,
+            )
+            return exc
+
         @contextmanager
         def _translate_errors(*, translate_unknown=True):
             """Use one SDK error mapping for both completion modes."""
@@ -2777,24 +3040,16 @@ class GeminiProvider:
                             ) from e
                         # Sub-classify 4xx by message body
                         raw_msg = str(e).lower()
-                        if (
-                            "context length" in raw_msg
-                            or "too many tokens" in raw_msg
-                            or "token limit" in raw_msg
-                            or (
-                                "exceeds" in raw_msg
-                                and (
-                                    "token" in raw_msg
-                                    or "context" in raw_msg
-                                    or "length" in raw_msg
-                                )
-                            )
-                        ):
-                            raise ContextLengthError(
+                        if _is_context_length_message(raw_msg):
+                            http_status = code if isinstance(code, int) else getattr(e, "status_code", None)
+                            ctx_err = ContextLengthError(
                                 error_msg,
                                 provider="gemini",
-                                status_code=getattr(e, "status_code", 400),
-                            ) from e
+                                status_code=http_status if isinstance(http_status, int) else 400,
+                            )
+                            if http_status == 400:
+                                _attach_overflow_feedback(ctx_err, e)
+                            raise ctx_err from e
                         if (
                             "content filter" in raw_msg
                             or "safety" in raw_msg
@@ -2865,6 +3120,13 @@ class GeminiProvider:
                             error_text(e), provider="gemini", status_code=403
                         ) from e
                     if isinstance(e, google_exceptions.InvalidArgument):
+                        if _is_context_length_message(str(e)):
+                            raise _attach_overflow_feedback(
+                                ContextLengthError(
+                                    error_text(e), provider="gemini", status_code=400
+                                ),
+                                e,
+                            ) from e
                         raise InvalidRequestError(
                             error_text(e), provider="gemini", status_code=400
                         ) from e
@@ -3256,6 +3518,11 @@ class GeminiProvider:
                         # Visible text has already escaped to streaming consumers
                         # (which may be append-only). Do not replay automatically.
                         _translated.retryable = False
+                    if (public_text_emitted or partial_emitted) and hasattr(
+                        _translated, "_gemini_overflow_feedback"
+                    ):
+                        # Never replay via overflow recovery once any stream output arrived.
+                        delattr(_translated, "_gemini_overflow_feedback")
                     _scrub_image_error(_translated)
                     raise
 
