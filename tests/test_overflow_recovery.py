@@ -353,6 +353,180 @@ async def test_recover_context_overflow_works_for_redacted_image_requests() -> N
 
     # Public error stays redacted, while safe integer counts still enable recovery.
     assert "1051102" not in str(caught.value)
+    assert getattr(caught.value, "context_input_tokens", None) == 1_051_102
+    assert getattr(caught.value, "context_input_limit", None) == 1_047_576
+    decision = provider.recover_context_overflow(
+        request, caught.value, context_estimate=850_000
+    )
+    assert decision is not None
+    assert decision["estimated_input_tokens"] == 1_051_102
+    assert decision["input_limit_tokens"] == 1_047_576
+
+
+@pytest.mark.asyncio
+async def test_complete_does_not_crash_on_non_json_serializable_metadata() -> None:
+    """Best-effort fingerprinting must never break ordinary generation."""
+    provider = _neon_provider(use_streaming=False)
+    fake_part = SimpleNamespace(
+        text="hello", thought=False, thought_signature=None, function_call=None
+    )
+    fake_response = SimpleNamespace(
+        candidates=[
+            SimpleNamespace(
+                content=SimpleNamespace(parts=[fake_part]), finish_reason="STOP"
+            )
+        ],
+        usage_metadata=SimpleNamespace(
+            prompt_token_count=10,
+            candidates_token_count=2,
+            total_token_count=12,
+            thoughts_token_count=0,
+        ),
+    )
+    models = SimpleNamespace(
+        generate_content=AsyncMock(return_value=fake_response),
+        generate_content_stream=AsyncMock(),
+    )
+    provider._client = SimpleNamespace(aio=SimpleNamespace(models=models))
+    request = ChatRequest(
+        messages=[Message(role="user", content="hi", metadata={"opaque": b"\xff\xfe"})],
+        max_output_tokens=1_000,
+    )
+
+    response = await provider.complete(request)
+    assert response.content[0].text == "hello"
+
+
+@pytest.mark.asyncio
+async def test_recover_context_overflow_refused_after_visible_stream_text_emitted() -> None:
+    """Once visible streaming text has escaped, overflow recovery must not replay."""
+    provider = _neon_provider(use_streaming=True)
+    provider.coordinator = SimpleNamespace(hooks=SimpleNamespace(emit=AsyncMock()))  # type: ignore[assignment]
+    text_chunk = SimpleNamespace(
+        candidates=[
+            SimpleNamespace(
+                content=SimpleNamespace(
+                    parts=[
+                        SimpleNamespace(
+                            text="Partial answer",
+                            thought=False,
+                            thought_signature=None,
+                            function_call=None,
+                        )
+                    ]
+                ),
+                finish_reason=None,
+            )
+        ],
+        usage_metadata=None,
+    )
+
+    async def stream_then_overflow(*args: Any, **kwargs: Any):
+        async def _gen():
+            yield text_chunk
+            raise _overflow_client_error()
+
+        return _gen()
+
+    models = SimpleNamespace(
+        generate_content_stream=AsyncMock(side_effect=stream_then_overflow),
+        generate_content=AsyncMock(),
+    )
+    provider._client = SimpleNamespace(aio=SimpleNamespace(models=models))
+    request = ChatRequest(
+        messages=[Message(role="user", content="Status check")],
+        max_output_tokens=1_000,
+    )
+
+    with pytest.raises(ContextLengthError) as caught:
+        await provider.complete(request)
+
+    assert caught.value.retryable is False
+    assert (
+        provider.recover_context_overflow(request, caught.value, context_estimate=850_000)
+        is None
+    )
+
+
+@pytest.mark.asyncio
+async def test_recover_context_overflow_survives_missing_tool_result_repair() -> None:
+    """Missing-tool-result repair must not mutate the original request witness."""
+    provider = _neon_provider(use_streaming=False)
+    _install_failing_client(provider, _overflow_client_error(), streaming=False)
+    request = ChatRequest(
+        messages=[
+            Message(role="user", content="Run command"),
+            Message(
+                role="assistant",
+                content=[
+                    {
+                        "type": "tool_call",
+                        "id": "call_unanswered",
+                        "name": "bash",
+                        "input": {"command": "echo hi"},
+                    }
+                ],
+            ),
+        ],
+        max_output_tokens=1_000,
+    )
+
+    with pytest.raises(ContextLengthError) as caught:
+        await provider.complete(request)
+
+    decision = provider.recover_context_overflow(
+        request, caught.value, context_estimate=850_000
+    )
+    assert decision is not None
+    assert decision["estimated_input_tokens"] == 1_051_102
+
+
+@pytest.mark.asyncio
+async def test_recover_context_overflow_rejects_spoofed_limit_mismatch() -> None:
+    """Ignore parsed overflow counts whose limit contradicts known model metadata."""
+    provider = _neon_provider(use_streaming=False)
+    _install_failing_client(
+        provider,
+        _overflow_client_error(actual=999_999_999, limit=10),
+        streaming=False,
+    )
+    request = ChatRequest(
+        messages=[Message(role="user", content="Status check")],
+        max_output_tokens=1_000,
+    )
+
+    with pytest.raises(ContextLengthError) as caught:
+        await provider.complete(request)
+
+    assert getattr(caught.value, "context_input_tokens", None) is None
+    assert (
+        provider.recover_context_overflow(request, caught.value, context_estimate=850_000)
+        is None
+    )
+
+
+@pytest.mark.asyncio
+async def test_google_api_core_invalid_argument_overflow_path() -> None:
+    """google.api_core.exceptions.InvalidArgument overflow also enables recovery."""
+    api_core_exceptions = pytest.importorskip("google.api_core.exceptions")
+    provider = _neon_provider(use_streaming=False)
+    _install_failing_client(
+        provider,
+        api_core_exceptions.InvalidArgument(
+            "The input token count exceeds the maximum number of tokens allowed "
+            "(1048576); input token count: 1051102."
+        ),
+        streaming=False,
+    )
+    request = ChatRequest(
+        messages=[Message(role="user", content="Status check")],
+        max_output_tokens=1_000,
+    )
+
+    with pytest.raises(ContextLengthError) as caught:
+        await provider.complete(request)
+
+    assert getattr(caught.value, "context_input_tokens", None) == 1_051_102
     decision = provider.recover_context_overflow(
         request, caught.value, context_estimate=850_000
     )

@@ -201,11 +201,11 @@ class _GeminiRequestPlan:
 _TOOL_PART_COUNT_RESERVE = 5
 
 _OVERFLOW_LIMIT_THEN_INPUT_RE = re.compile(
-    r"maximum number of tokens allowed\s*\((\d+)\).*?input token count\s*[:=]\s*(\d+)",
+    r"maximum\s+(?:number\s+of\s+)?tokens\s+allowed\s*\((\d+)\).*?input token count\s*[:=]\s*(\d+)",
     re.IGNORECASE | re.DOTALL,
 )
 _OVERFLOW_INPUT_THEN_LIMIT_RE = re.compile(
-    r"input token count\s*(?:[:=]|\()\s*(\d+)\)?.*?maximum[^0-9]*?(\d+)",
+    r"input token count\s*(?:[:=]|\()\s*(\d+)\)?\s*exceeds\s+(?:the\s+)?maximum\s+(?:number\s+of\s+)?tokens\s+allowed\s*\((\d+)\)",
     re.IGNORECASE | re.DOTALL,
 )
 
@@ -265,9 +265,19 @@ def _fingerprint_json(value: Any) -> str | None:
     """Stable SHA-256 fingerprint for one-shot overflow feedback verification."""
     try:
         serialized = json.dumps(value, sort_keys=True, ensure_ascii=False, allow_nan=False)
-    except (TypeError, ValueError):
+        encoded = serialized.encode("utf-8")
+    except (TypeError, ValueError, UnicodeError):
         return None
-    return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _fingerprint_request(request: ChatRequest) -> str | None:
+    """Best-effort immutable fingerprint of a ChatRequest; never breaks normal calls."""
+    try:
+        dumped = request.model_dump(mode="json")
+    except (TypeError, ValueError, UnicodeError):
+        return None
+    return _fingerprint_json(dumped)
 
 
 @dataclass
@@ -2169,8 +2179,6 @@ class GeminiProvider:
         validate_media = self._media_attempt_guard(request, kwargs)
         validate_media("transport")
         diagnostic_echoes = media_echoes(request)
-        overflow_request_fp = _fingerprint_json(request.model_dump(mode="json"))
-        overflow_options_fp = _fingerprint_json(kwargs)
         planned_request = request
         managed = self._session_media_capability() is not None
         if managed:
@@ -2180,6 +2188,8 @@ class GeminiProvider:
 
         # VALIDATE AND REPAIR: Check for missing tool results (backup safety net)
         missing = self._repair_missing_tool_results(planned_request, record_repairs=not managed)
+        overflow_request_fp = _fingerprint_request(request)
+        overflow_options_fp = _fingerprint_json(kwargs)
         if missing:
             logger.warning(
                 f"[PROVIDER] Gemini: Detected {len(missing)} missing tool result(s). "
@@ -2744,10 +2754,7 @@ class GeminiProvider:
         ):
             return None
         feedback.consumed = True
-        if (
-            _fingerprint_json(failed_request.model_dump(mode="json"))
-            != feedback.request_fingerprint
-        ):
+        if _fingerprint_request(failed_request) != feedback.request_fingerprint:
             return None
         merged_options = self._merge_request_options(request_options, {})
         if _fingerprint_json(merged_options) != feedback.options_fingerprint:
@@ -2871,26 +2878,30 @@ class GeminiProvider:
         def _attach_overflow_feedback(
             exc: ContextLengthError, raw_error: Exception
         ) -> ContextLengthError:
-            if (
-                _overflow_request is None
-                or _overflow_request_fingerprint is None
-                or _overflow_options_fingerprint is None
-            ):
-                return exc
-            raw_details = getattr(raw_error, "details", None)
-            if raw_details is not None:
-                try:
-                    raw_source = json.dumps(raw_details)
-                except (TypeError, ValueError):
-                    raw_source = str(raw_error)
-            else:
-                raw_source = str(raw_error)
-            counts = _parse_context_overflow_counts(raw_source)
+            counts = None
+            raw_message = getattr(raw_error, "message", None)
+            if isinstance(raw_message, str) and raw_message:
+                counts = _parse_context_overflow_counts(raw_message)
+            if counts is None:
+                raw_details = getattr(raw_error, "details", None)
+                if raw_details is not None:
+                    try:
+                        raw_source = json.dumps(raw_details)
+                    except (TypeError, ValueError):
+                        raw_source = str(raw_error)
+                    counts = _parse_context_overflow_counts(raw_source)
             if counts is None:
                 counts = _parse_context_overflow_counts(str(raw_error))
             if counts is None:
                 return exc
             actual_input, parsed_limit = counts
+            model_limits = self._model_limits(model)
+            if (
+                model_limits is not None
+                and model_limits.context_window > 0
+                and parsed_limit != model_limits.context_window
+            ):
+                return exc
             effective_limit = parsed_limit
             output_cap = (
                 max_tokens
@@ -2906,6 +2917,17 @@ class GeminiProvider:
             ):
                 effective_limit = parsed_limit - output_cap
             if actual_input <= effective_limit or effective_limit <= 0:
+                return exc
+            # Expose validated numeric-only counts on the translated exception
+            # (never prompt/image content) so host diagnostics can surface the
+            # real rejected request size without inspecting private state.
+            exc.context_input_tokens = actual_input  # type: ignore[attr-defined]
+            exc.context_input_limit = effective_limit  # type: ignore[attr-defined]
+            if (
+                _overflow_request is None
+                or _overflow_request_fingerprint is None
+                or _overflow_options_fingerprint is None
+            ):
                 return exc
             exc._gemini_overflow_feedback = _GeminiOverflowFeedback(  # type: ignore[attr-defined]
                 owner=self._overflow_feedback_owner,
@@ -3466,6 +3488,11 @@ class GeminiProvider:
                         # Visible text has already escaped to streaming consumers
                         # (which may be append-only). Do not replay automatically.
                         _translated.retryable = False
+                    if (public_text_emitted or partial_emitted) and hasattr(
+                        _translated, "_gemini_overflow_feedback"
+                    ):
+                        # Never replay via overflow recovery once any stream output arrived.
+                        delattr(_translated, "_gemini_overflow_feedback")
                     _scrub_image_error(_translated)
                     raise
 
