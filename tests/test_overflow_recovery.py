@@ -537,7 +537,7 @@ async def test_google_api_core_invalid_argument_overflow_path() -> None:
 
 @pytest.mark.asyncio
 async def test_complete_does_not_execute_or_break_on_throwing_metadata_iterator() -> None:
-    """Fingerprinting excludes metadata so lazy or throwing iterators never break complete()."""
+    """Fingerprinting excludes arbitrary request and message metadata so lazy iterators are untouched."""
     provider = _neon_provider(use_streaming=False)
     _install_failing_client(provider, _overflow_client_error(), streaming=False)
 
@@ -545,21 +545,36 @@ async def test_complete_does_not_execute_or_break_on_throwing_metadata_iterator(
         raise RuntimeError("metadata iterator must not be evaluated")
         yield "never"  # pragma: no cover
 
+    msg_iter_called = False
+
+    def _msg_gen():
+        nonlocal msg_iter_called
+        msg_iter_called = True
+        yield "untouched"
+
     request = ChatRequest(
-        messages=[Message(role="user", content="Status check")],
+        messages=[Message(role="user", content="Status check", metadata={"lazy": _msg_gen()})],
         max_output_tokens=1_000,
-        metadata={"lazy": _exploding_gen()},
+        metadata={"lazy": _exploding_gen(), "thinking_budget": 128},
     )
 
     with pytest.raises(ContextLengthError) as caught:
         await provider.complete(request)
 
-    # Request reached the provider and overflow recovery still works cleanly.
+    assert msg_iter_called is False
+    # Mutating wire-relevant metadata (thinking_budget / include_thoughts) must invalidate feedback.
+    mutated = request.model_copy(update={"metadata": {"thinking_budget": 256}})
+    assert (
+        provider.recover_context_overflow(mutated, caught.value, context_estimate=850_000)
+        is None
+    )
+    # Original request still recovers cleanly.
     decision = provider.recover_context_overflow(
         request, caught.value, context_estimate=850_000
     )
     assert decision is not None
     assert decision["estimated_input_tokens"] == 1_051_102
+    assert msg_iter_called is False
 
 
 @pytest.mark.asyncio

@@ -271,17 +271,42 @@ def _fingerprint_json(value: Any) -> str | None:
     return hashlib.sha256(encoded).hexdigest()
 
 
-def _fingerprint_request(request: ChatRequest) -> str | None:
-    """Best-effort immutable fingerprint of a ChatRequest; never breaks normal calls.
+_WIRE_REQUEST_METADATA_KEYS = ("thinking_budget", "include_thoughts")
 
-    Excludes ``metadata`` because caller metadata is never sent on the Gemini wire
-    and may hold opaque objects or lazy iterators.
+
+def _fingerprint_request(request: ChatRequest) -> str | None:
+    """Best-effort immutable fingerprint of wire-relevant ChatRequest fields.
+
+    Excludes arbitrary caller metadata on both the request and nested messages
+    (which may hold opaque objects or lazy iterators) while explicitly hashing
+    the metadata keys that influence Gemini request configuration or media
+    witness identity.
     """
     try:
-        dumped = request.model_dump(mode="json", exclude={"metadata"})
+        dumped = request.model_dump(
+            mode="json",
+            exclude={"metadata": True, "messages": {"__all__": {"metadata"}}},
+        )
+        req_meta = request.metadata if isinstance(request.metadata, dict) else {}
+        wire_req_meta = {
+            k: req_meta[k] for k in _WIRE_REQUEST_METADATA_KEYS if k in req_meta
+        }
+        wire_msg_meta = [
+            msg.metadata[_SESSION_MEDIA_CAPABILITY]
+            if isinstance(getattr(msg, "metadata", None), dict)
+            and _SESSION_MEDIA_CAPABILITY in msg.metadata
+            else None
+            for msg in request.messages
+        ]
     except Exception:
         return None
-    return _fingerprint_json(dumped)
+    return _fingerprint_json(
+        {
+            "request": dumped,
+            "request_metadata": wire_req_meta,
+            "message_media_metadata": wire_msg_meta,
+        }
+    )
 
 
 @dataclass
