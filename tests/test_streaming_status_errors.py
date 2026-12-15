@@ -12,7 +12,11 @@ from amplifier_core.message_models import ChatRequest, ImageBlock, Message
 from google import genai
 from google.genai import errors as sdk_errors, types
 
-from amplifier_module_provider_gemini import FunctionCallTruncationError, GeminiProvider
+from amplifier_module_provider_gemini import (
+    FunctionCallTruncationError,
+    GeminiProvider,
+    MalformedFunctionCallError,
+)
 from amplifier_module_provider_gemini._image_input import IMAGE_ERROR
 
 
@@ -671,3 +675,559 @@ async def test_image_request_function_call_truncation_keeps_class_and_redacts():
     assert caught.value.__cause__ is None
     assert caught.value.__context__ is None
     assert method.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_streaming_malformed_function_call_after_thinking_and_seal_retries_and_recovers():
+    """Thinking + empty seal-only text + MALFORMED_FUNCTION_CALL retries and recovers cleanly."""
+    attempts = 0
+
+    async def stream_attempt_1():
+        yield SimpleNamespace(
+            candidates=[
+                SimpleNamespace(
+                    content=SimpleNamespace(
+                        parts=[SimpleNamespace(text="Planning tab_open...", thought=True)]
+                    ),
+                    finish_reason=None,
+                )
+            ],
+            usage_metadata=None,
+        )
+        yield SimpleNamespace(
+            candidates=[
+                SimpleNamespace(
+                    content=SimpleNamespace(
+                        parts=[SimpleNamespace(text="", thought=False, thought_signature=b"\x01seal")]
+                    ),
+                    finish_reason=types.FinishReason.MALFORMED_FUNCTION_CALL,
+                    finish_message="Malformed function call: unexpected colon in argument key",
+                )
+            ],
+            usage_metadata=SimpleNamespace(
+                prompt_token_count=100, candidates_token_count=20, total_token_count=120
+            ),
+        )
+
+    async def stream_attempt_2():
+        yield SimpleNamespace(
+            candidates=[
+                SimpleNamespace(
+                    content=SimpleNamespace(
+                        parts=[
+                            SimpleNamespace(
+                                function_call=SimpleNamespace(name="tab_open", args={"url": "https://example.com"})
+                            )
+                        ]
+                    ),
+                    finish_reason=types.FinishReason.STOP,
+                )
+            ],
+            usage_metadata=SimpleNamespace(
+                prompt_token_count=100, candidates_token_count=15, total_token_count=115
+            ),
+        )
+
+    def make_stream(**kwargs):
+        nonlocal attempts
+        attempts += 1
+        return stream_attempt_1() if attempts == 1 else stream_attempt_2()
+
+    p = GeminiProvider(
+        api_key="not-a-real-key",
+        config={
+            "use_streaming": True,
+            "max_retries": 2,
+            "min_retry_delay": 0.001,
+            "retry_jitter": False,
+            "max_concurrent_requests": 0,
+        },
+    )
+    events = []
+
+    async def emit(name, payload):
+        events.append((name, payload))
+
+    p.coordinator = SimpleNamespace(hooks=SimpleNamespace(emit=emit))
+    p._client = SimpleNamespace(
+        aio=SimpleNamespace(models=SimpleNamespace(generate_content_stream=AsyncMock(side_effect=make_stream)))
+    )
+
+    result = await p.complete(request())
+
+    assert attempts == 2
+    assert result.finish_reason == "tool_calls"
+    assert result.tool_calls is not None and len(result.tool_calls) == 1
+    assert result.tool_calls[0].name == "tab_open"
+    # No leftover empty seal-only TextBlock from attempt 1
+    assert all(getattr(b, "type", None) != "text" or getattr(b, "text", "") for b in (result.content or []))
+    aborted = [payload for name, payload in events if name == "llm:stream_aborted"]
+    retries = [payload for name, payload in events if name == "provider:retry"]
+    ok_responses = [payload for name, payload in events if name == "llm:response" and payload.get("status") == "ok"]
+    assert len(aborted) == 1
+    assert aborted[0]["error"]["type"] == "MalformedFunctionCallError"
+    assert len(retries) == 1
+    assert retries[0]["error_type"] == "MalformedFunctionCallError"
+    assert "unexpected colon in argument key" in retries[0]["error_message"]
+    assert len(ok_responses) == 1
+    assert ok_responses[0]["finish_reason"] == "tool_calls"
+
+
+@pytest.mark.asyncio
+async def test_streaming_malformed_function_call_after_visible_text_does_not_retry():
+    """Once visible text escaped via llm:stream_block_delta, MALFORMED_FUNCTION_CALL does not retry."""
+    attempts = 0
+
+    async def stream():
+        nonlocal attempts
+        attempts += 1
+        yield SimpleNamespace(
+            candidates=[
+                SimpleNamespace(
+                    content=SimpleNamespace(
+                        parts=[SimpleNamespace(text="Actually invoking tab_open now!", thought=False)]
+                    ),
+                    finish_reason=None,
+                )
+            ],
+            usage_metadata=None,
+        )
+        yield SimpleNamespace(
+            candidates=[
+                SimpleNamespace(
+                    content=SimpleNamespace(
+                        parts=[SimpleNamespace(text="", thought=False, thought_signature=b"\x02seal")]
+                    ),
+                    finish_reason=types.FinishReason.MALFORMED_FUNCTION_CALL,
+                    finish_message="Malformed function call: invalid key syntax",
+                )
+            ],
+            usage_metadata=None,
+        )
+
+    p = GeminiProvider(
+        api_key="not-a-real-key",
+        config={
+            "use_streaming": True,
+            "max_retries": 2,
+            "min_retry_delay": 0.001,
+            "retry_jitter": False,
+            "max_concurrent_requests": 0,
+        },
+    )
+    events = []
+
+    async def emit(name, payload):
+        events.append((name, payload))
+
+    p.coordinator = SimpleNamespace(hooks=SimpleNamespace(emit=emit))
+    p._client = SimpleNamespace(
+        aio=SimpleNamespace(models=SimpleNamespace(generate_content_stream=AsyncMock(side_effect=lambda **kw: stream())))
+    )
+
+    with pytest.raises(MalformedFunctionCallError) as caught:
+        await p.complete(request())
+
+    assert type(caught.value) is MalformedFunctionCallError
+    assert caught.value.retryable is False
+    assert caught.value.finish_message == "Malformed function call: invalid key syntax"
+    assert "invalid key syntax" in str(caught.value)
+    assert attempts == 1
+    assert [payload for name, payload in events if name == "provider:retry"] == []
+    aborted = [payload for name, payload in events if name == "llm:stream_aborted"]
+    assert len(aborted) == 1
+    assert aborted[0]["error"]["type"] == "MalformedFunctionCallError"
+    error_responses = [payload for name, payload in events if name == "llm:response" and payload.get("status") == "error"]
+    assert len(error_responses) == 1
+    assert "invalid key syntax" in error_responses[0]["error"]
+
+
+@pytest.mark.asyncio
+async def test_streaming_malformed_function_call_exhausts_retries():
+    """Persistent MALFORMED_FUNCTION_CALL exhausts retries, raises MalformedFunctionCallError with finish_message."""
+    attempts = 0
+
+    async def stream():
+        nonlocal attempts
+        attempts += 1
+        yield SimpleNamespace(
+            candidates=[
+                SimpleNamespace(
+                    content=SimpleNamespace(parts=[SimpleNamespace(text="Deliberating...", thought=True)]),
+                    finish_reason=None,
+                )
+            ],
+            usage_metadata=None,
+        )
+        yield SimpleNamespace(
+            candidates=[
+                SimpleNamespace(
+                    content=SimpleNamespace(parts=[]),
+                    finish_reason="MALFORMED_FUNCTION_CALL",
+                    finish_message="Malformed function call: persistent failure",
+                )
+            ],
+            usage_metadata=None,
+        )
+
+    p = GeminiProvider(
+        api_key="not-a-real-key",
+        config={
+            "use_streaming": True,
+            "max_retries": 2,
+            "min_retry_delay": 0.001,
+            "retry_jitter": False,
+            "max_concurrent_requests": 0,
+        },
+    )
+    events = []
+
+    async def emit(name, payload):
+        events.append((name, payload))
+
+    p.coordinator = SimpleNamespace(hooks=SimpleNamespace(emit=emit))
+    p._client = SimpleNamespace(
+        aio=SimpleNamespace(models=SimpleNamespace(generate_content_stream=AsyncMock(side_effect=lambda **kw: stream())))
+    )
+
+    with pytest.raises(MalformedFunctionCallError) as caught:
+        await p.complete(request())
+
+    assert attempts == 3
+    assert caught.value.retryable is True
+    assert caught.value.finish_message == "Malformed function call: persistent failure"
+    assert "persistent failure" in str(caught.value)
+    assert len([payload for name, payload in events if name == "provider:retry"]) == 2
+    assert len([payload for name, payload in events if name == "llm:stream_aborted"]) == 3
+    error_responses = [payload for name, payload in events if name == "llm:response" and payload.get("status") == "error"]
+    assert len(error_responses) == 1
+    assert "persistent failure" in error_responses[0]["error"]
+
+
+@pytest.mark.asyncio
+async def test_streaming_malformed_function_call_with_partial_tool_call_never_returns_partial_calls():
+    """If one function_call streamed before a second call caused MALFORMED_FUNCTION_CALL, raise and never return partial calls."""
+    async def stream():
+        yield SimpleNamespace(
+            candidates=[
+                SimpleNamespace(
+                    content=SimpleNamespace(
+                        parts=[
+                            SimpleNamespace(
+                                function_call=SimpleNamespace(name="bash", args={"command": "echo hi"})
+                            )
+                        ]
+                    ),
+                    finish_reason=None,
+                )
+            ],
+            usage_metadata=None,
+        )
+        yield SimpleNamespace(
+            candidates=[
+                SimpleNamespace(
+                    content=SimpleNamespace(parts=[]),
+                    finish_reason=types.FinishReason.MALFORMED_FUNCTION_CALL,
+                    finish_message="Malformed function call on second tool",
+                )
+            ],
+            usage_metadata=None,
+        )
+
+    p = GeminiProvider(
+        api_key="not-a-real-key",
+        config={"use_streaming": True, "max_retries": 0, "max_concurrent_requests": 0},
+    )
+    events = []
+
+    async def emit(name, payload):
+        events.append((name, payload))
+
+    p.coordinator = SimpleNamespace(hooks=SimpleNamespace(emit=emit))
+    p._client = SimpleNamespace(
+        aio=SimpleNamespace(models=SimpleNamespace(generate_content_stream=AsyncMock(side_effect=lambda **kw: stream())))
+    )
+
+    with pytest.raises(MalformedFunctionCallError) as caught:
+        await p.complete(request())
+
+    assert caught.value.finish_message == "Malformed function call on second tool"
+    assert len([payload for name, payload in events if name == "llm:stream_aborted"]) == 1
+    assert [payload for name, payload in events if name == "llm:response" and payload.get("status") == "ok"] == []
+    assert len([payload for name, payload in events if name == "llm:response" and payload.get("status") == "error"]) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("empty_content", [False, True])
+async def test_non_streaming_malformed_function_call_retries_recovers_and_preserves_raw(empty_content):
+    """Non-streaming MALFORMED_FUNCTION_CALL (with or without content/parts) retries, recovers, and preserves raw logging."""
+    malformed_candidate = SimpleNamespace(
+        content=None if empty_content else SimpleNamespace(parts=[SimpleNamespace(text="", thought=False, thought_signature=b"s")]),
+        finish_reason=types.FinishReason.MALFORMED_FUNCTION_CALL,
+        finish_message="Malformed function call in blocking mode",
+    )
+    ok_part = SimpleNamespace(text="Recovered blocking answer", thought=False)
+    ok_response = SimpleNamespace(
+        candidates=[
+            SimpleNamespace(
+                content=SimpleNamespace(parts=[ok_part]),
+                finish_reason=types.FinishReason.STOP,
+            )
+        ],
+        usage_metadata=SimpleNamespace(prompt_token_count=10, candidates_token_count=5, total_token_count=15),
+    )
+    method = AsyncMock(
+        side_effect=[
+            SimpleNamespace(candidates=[malformed_candidate], usage_metadata=None),
+            ok_response,
+        ]
+    )
+
+    p = GeminiProvider(
+        api_key="not-a-real-key",
+        config={
+            "use_streaming": False,
+            "raw": True,
+            "max_retries": 2,
+            "min_retry_delay": 0.001,
+            "retry_jitter": False,
+            "max_concurrent_requests": 0,
+        },
+    )
+    events = []
+
+    async def emit(name, payload):
+        events.append((name, payload))
+
+    p.coordinator = SimpleNamespace(hooks=SimpleNamespace(emit=emit))
+    p._client = SimpleNamespace(aio=SimpleNamespace(models=SimpleNamespace(generate_content=method)))
+
+    result = await p.complete(request())
+
+    assert method.await_count == 2
+    assert result.text == "Recovered blocking answer"
+    assert result.finish_reason == "stop"
+    retries = [payload for name, payload in events if name == "provider:retry"]
+    assert len(retries) == 1
+    assert retries[0]["error_type"] == "MalformedFunctionCallError"
+    ok_responses = [payload for name, payload in events if name == "llm:response" and payload.get("status") == "ok"]
+    assert len(ok_responses) == 1
+    assert ok_responses[0]["finish_reason"] == "stop"
+    assert "raw" in ok_responses[0]
+
+
+@pytest.mark.asyncio
+async def test_non_streaming_malformed_function_call_exhaustion():
+    """Non-streaming persistent MALFORMED_FUNCTION_CALL exhausts retries and raises MalformedFunctionCallError."""
+    malformed = SimpleNamespace(
+        candidates=[
+            SimpleNamespace(
+                content=None,
+                finish_reason="MALFORMED_FUNCTION_CALL",
+                finish_message="Still malformed",
+            )
+        ],
+        usage_metadata=None,
+    )
+    method = AsyncMock(return_value=malformed)
+    p = GeminiProvider(
+        api_key="not-a-real-key",
+        config={
+            "use_streaming": False,
+            "max_retries": 1,
+            "min_retry_delay": 0.001,
+            "retry_jitter": False,
+            "max_concurrent_requests": 0,
+        },
+    )
+    events = []
+
+    async def emit(name, payload):
+        events.append((name, payload))
+
+    p.coordinator = SimpleNamespace(hooks=SimpleNamespace(emit=emit))
+    p._client = SimpleNamespace(aio=SimpleNamespace(models=SimpleNamespace(generate_content=method)))
+
+    with pytest.raises(MalformedFunctionCallError) as caught:
+        await p.complete(request())
+
+    assert method.await_count == 2
+    assert caught.value.retryable is True
+    assert caught.value.finish_message == "Still malformed"
+    assert len([payload for name, payload in events if name == "provider:retry"]) == 1
+    error_responses = [payload for name, payload in events if name == "llm:response" and payload.get("status") == "error"]
+    assert len(error_responses) == 1
+    assert "Still malformed" in error_responses[0]["error"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [False, True])
+async def test_image_request_malformed_function_call_scrubs_message_and_finish_message(streaming, caplog):
+    """MALFORMED_FUNCTION_CALL on an image request scrubs str(exc), finish_message, events, and logs."""
+    p = GeminiProvider(
+        api_key="not-a-real-key",
+        config={
+            "use_streaming": streaming,
+            "max_retries": 0,
+            "max_concurrent_requests": 0,
+        },
+    )
+    events = []
+
+    async def emit(name, payload):
+        events.append((name, payload))
+
+    p.coordinator = SimpleNamespace(hooks=SimpleNamespace(emit=emit))
+
+    candidate = SimpleNamespace(
+        content=SimpleNamespace(parts=[SimpleNamespace(text="thinking", thought=True)]),
+        finish_reason="MALFORMED_FUNCTION_CALL",
+        finish_message="sensitive secret prompt fragment bG9jYWw=",
+    )
+    response = SimpleNamespace(candidates=[candidate], usage_metadata=None)
+
+    async def stream():
+        yield response
+
+    p._client = SimpleNamespace(
+        aio=SimpleNamespace(
+            models=SimpleNamespace(
+                generate_content=AsyncMock(return_value=response),
+                generate_content_stream=AsyncMock(side_effect=lambda **kw: stream()),
+            )
+        )
+    )
+    p._client_uses_canonical_developer_route = True
+    p._count_route_client = p._client
+
+    with pytest.raises(MalformedFunctionCallError) as caught:
+        await p._complete_chat_request(image_request(), validate_media=lambda stage: None)
+
+    assert type(caught.value) is MalformedFunctionCallError
+    assert str(caught.value) == IMAGE_ERROR
+    assert caught.value.finish_message is None
+    assert caught.value.__cause__ is None
+    assert caught.value.__context__ is None
+    assert "sensitive secret" not in json.dumps(events)
+    assert "bG9jYWw=" not in json.dumps(events)
+    assert "sensitive secret" not in caplog.text
+    assert "bG9jYWw=" not in caplog.text
+    error_responses = [payload for name, payload in events if name == "llm:response" and payload.get("status") == "error"]
+    assert len(error_responses) == 1
+    assert error_responses[0]["error"] == IMAGE_ERROR
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [False, True])
+async def test_normal_stop_llm_response_includes_finish_reason_and_finish_message(streaming):
+    """Normal STOP response emits finish_reason (and finish_message when non-empty) on llm:response."""
+    response = SimpleNamespace(
+        candidates=[
+            SimpleNamespace(
+                content=SimpleNamespace(parts=[SimpleNamespace(text="Done.", thought=False)]),
+                finish_reason=types.FinishReason.STOP,
+                finish_message="Completed normally",
+            )
+        ],
+        usage_metadata=SimpleNamespace(prompt_token_count=5, candidates_token_count=2, total_token_count=7),
+    )
+
+    async def stream():
+        yield response
+
+    p = GeminiProvider(
+        api_key="not-a-real-key",
+        config={"use_streaming": streaming, "max_retries": 0, "max_concurrent_requests": 0},
+    )
+    events = []
+
+    async def emit(name, payload):
+        events.append((name, payload))
+
+    p.coordinator = SimpleNamespace(hooks=SimpleNamespace(emit=emit))
+    p._client = SimpleNamespace(
+        aio=SimpleNamespace(
+            models=SimpleNamespace(
+                generate_content=AsyncMock(return_value=response),
+                generate_content_stream=AsyncMock(side_effect=lambda **kw: stream()),
+            )
+        )
+    )
+
+    result = await p.complete(request())
+
+    assert result.finish_reason == "stop"
+    assert result.metadata["gemini_finish_reason"] == "STOP"
+    assert result.metadata["gemini_finish_message"] == "Completed normally"
+    ok_responses = [payload for name, payload in events if name == "llm:response" and payload.get("status") == "ok"]
+    assert len(ok_responses) == 1
+    assert ok_responses[0]["finish_reason"] == "stop"
+    assert ok_responses[0]["finish_message"] == "Completed normally"
+
+
+@pytest.mark.asyncio
+async def test_malformed_function_call_without_finish_message_uses_base_message():
+    """MALFORMED_FUNCTION_CALL without finish_message formats cleanly with finish_message=None."""
+    response = SimpleNamespace(
+        candidates=[
+            SimpleNamespace(
+                content=None,
+                finish_reason="MALFORMED_FUNCTION_CALL",
+                finish_message=None,
+            )
+        ],
+        usage_metadata=None,
+    )
+    p = GeminiProvider(
+        api_key="not-a-real-key",
+        config={"use_streaming": False, "max_retries": 0, "max_concurrent_requests": 0},
+    )
+    p._client = SimpleNamespace(
+        aio=SimpleNamespace(models=SimpleNamespace(generate_content=AsyncMock(return_value=response)))
+    )
+
+    with pytest.raises(MalformedFunctionCallError) as caught:
+        await p.complete(request())
+
+    assert str(caught.value) == "Gemini generated a malformed function call"
+    assert caught.value.finish_message is None
+    assert caught.value.retryable is True
+
+
+@pytest.mark.asyncio
+async def test_image_request_normal_stop_omits_finish_message_from_llm_response():
+    """On image requests, llm:response includes finish_reason but omits finish_message."""
+    response = SimpleNamespace(
+        candidates=[
+            SimpleNamespace(
+                content=SimpleNamespace(parts=[SimpleNamespace(text="Saw an image.", thought=False)]),
+                finish_reason=types.FinishReason.STOP,
+                finish_message="provider note bG9jYWw=",
+            )
+        ],
+        usage_metadata=SimpleNamespace(prompt_token_count=10, candidates_token_count=4, total_token_count=14),
+    )
+    p = GeminiProvider(
+        api_key="not-a-real-key",
+        config={"use_streaming": False, "max_retries": 0, "max_concurrent_requests": 0},
+    )
+    events = []
+
+    async def emit(name, payload):
+        events.append((name, payload))
+
+    p.coordinator = SimpleNamespace(hooks=SimpleNamespace(emit=emit))
+    p._client = SimpleNamespace(
+        aio=SimpleNamespace(models=SimpleNamespace(generate_content=AsyncMock(return_value=response)))
+    )
+    p._client_uses_canonical_developer_route = True
+    p._count_route_client = p._client
+
+    result = await p._complete_chat_request(image_request(), validate_media=lambda stage: None)
+
+    assert result.finish_reason == "stop"
+    ok_responses = [payload for name, payload in events if name == "llm:response" and payload.get("status") == "ok"]
+    assert len(ok_responses) == 1
+    assert ok_responses[0]["finish_reason"] == "stop"
+    assert "finish_message" not in ok_responses[0]
+    assert "bG9jYWw=" not in json.dumps(events)
