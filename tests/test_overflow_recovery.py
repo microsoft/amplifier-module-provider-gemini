@@ -532,6 +532,7 @@ async def test_google_api_core_invalid_argument_overflow_path() -> None:
     )
     assert decision is not None
     assert decision["estimated_input_tokens"] == 1_051_102
+    assert decision["input_limit_tokens"] == 1_047_576
 
 
 @pytest.mark.asyncio
@@ -595,4 +596,3 @@ async def test_non_400_client_error_does_not_attach_overflow_recovery_feedback(
         provider.recover_context_overflow(request, caught.value, context_estimate=850_000)
         is None
     )
-    assert decision["input_limit_tokens"] == 1_047_576
