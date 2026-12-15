@@ -3,7 +3,12 @@ Gemini provider module for Amplifier.
 Integrates with Google's Gemini API.
 """
 
-__all__ = ["FunctionCallTruncationError", "GeminiProvider", "mount"]
+__all__ = [
+    "FunctionCallTruncationError",
+    "GeminiProvider",
+    "MalformedFunctionCallError",
+    "mount",
+]
 
 # Amplifier module metadata
 __amplifier_module_type__ = "provider"
@@ -110,6 +115,22 @@ class FunctionCallTruncationError(LLMError):
         model: str | None = None,
     ) -> None:
         super().__init__(message, provider=provider, model=model, retryable=False)
+
+
+class MalformedFunctionCallError(LLMError):
+    """Gemini aborted a response due to a malformed function call."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        provider: str | None = None,
+        model: str | None = None,
+        retryable: bool = True,
+        finish_message: str | None = None,
+    ) -> None:
+        self.finish_message = finish_message
+        super().__init__(message, provider=provider, model=model, retryable=retryable)
 
 # ---------------------------------------------------------------------------
 # Teardown hard bound (see GeminiProvider.close)
@@ -3165,6 +3186,8 @@ class GeminiProvider:
             if image_request:
                 exc.args = (IMAGE_ERROR,)
                 exc.model = diagnostic_copy(exc.model, diagnostic_echoes)
+                if hasattr(exc, "finish_message"):
+                    exc.finish_message = None  # type: ignore[attr-defined]
                 exc.__cause__ = None
                 exc.__context__ = None
 
@@ -3172,12 +3195,43 @@ class GeminiProvider:
             """Single API call attempt with SDK → kernel error translation."""
             try:
                 with _translate_errors():
-                    return await asyncio.wait_for(
+                    raw_response = await asyncio.wait_for(
                         transport_client().aio.models.generate_content(
                             model=model, contents=all_messages, config=config
                         ),
                         timeout=self.timeout,
                     )
+
+                # Validate response structure
+                if not raw_response.candidates or len(raw_response.candidates) == 0:
+                    raise ValueError("Gemini API returned no candidates in response")
+
+                candidate0 = raw_response.candidates[0]
+                raw_reason = getattr(candidate0, "finish_reason", None)
+                raw_reason = getattr(raw_reason, "value", raw_reason)
+                has_content = hasattr(candidate0, "content") and bool(
+                    candidate0.content
+                )
+                has_parts = (
+                    has_content
+                    and hasattr(candidate0.content, "parts")
+                    and bool(candidate0.content.parts)
+                )
+                if raw_reason != "MALFORMED_FUNCTION_CALL":
+                    if not has_content:
+                        logger.error("Gemini response candidate has no content")
+                        raise ValueError("Gemini API response candidate has no content")
+                    if not has_parts:
+                        logger.error("Gemini response content has no parts")
+                        raise ValueError("Gemini API response content has no parts")
+
+                # Convert inside retry_with_backoff so retryable conversion
+                # failures (e.g. MalformedFunctionCallError) retry automatically
+                # while non-retryable ones (FunctionCallTruncationError) fail fast.
+                chat_resp = self._convert_to_chat_response(
+                    raw_response, model=model, diagnostic_echoes=diagnostic_echoes
+                )
+                return raw_response, chat_resp
             except LLMError as _translated:
                 _scrub_image_error(_translated)
                 raise
@@ -3301,6 +3355,7 @@ class GeminiProvider:
             collected_parts: list = []
             final_usage_metadata = None
             final_finish_reason = None
+            final_finish_message: str | None = None
 
             def _flush_block() -> None:
                 """Merge text fragments into one part and append to collected_parts."""
@@ -3394,6 +3449,9 @@ class GeminiProvider:
                         reason = getattr(candidates[0], "finish_reason", None)
                         if reason:
                             final_finish_reason = reason
+                        finish_msg = getattr(candidates[0], "finish_message", None)
+                        if isinstance(finish_msg, str) and finish_msg.strip():
+                            final_finish_message = finish_msg
 
                     # Guard against heartbeat chunks
                     try:
@@ -3491,7 +3549,13 @@ class GeminiProvider:
                 # Assemble ChatResponse by reusing _convert_to_chat_response
                 # with a synthetic response built from collected virtual parts
                 _synth = _NS(
-                    candidates=[_NS(content=_NS(parts=collected_parts), finish_reason=final_finish_reason)],
+                    candidates=[
+                        _NS(
+                            content=_NS(parts=collected_parts),
+                            finish_reason=final_finish_reason,
+                            finish_message=final_finish_message,
+                        )
+                    ],
                     usage_metadata=final_usage_metadata,
                 )
                 return self._convert_to_chat_response(
@@ -3582,33 +3646,10 @@ class GeminiProvider:
                     on_retry=_on_retry,
                 )
             else:
-                response = await retry_with_backoff(
+                response, chat_response = await retry_with_backoff(
                     _do_complete_guarded,
                     self._retry_config,
                     on_retry=_on_retry,
-                )
-
-                # Validate response structure
-                if not response.candidates or len(response.candidates) == 0:
-                    raise ValueError("Gemini API returned no candidates in response")
-
-                if (
-                    not hasattr(response.candidates[0], "content")
-                    or not response.candidates[0].content
-                ):
-                    logger.error("Gemini response candidate has no content")
-                    raise ValueError("Gemini API response candidate has no content")
-
-                if (
-                    not hasattr(response.candidates[0].content, "parts")
-                    or not response.candidates[0].content.parts
-                ):
-                    logger.error("Gemini response content has no parts")
-                    raise ValueError("Gemini API response content has no parts")
-
-                # Convert to ChatResponse first (ordering fix — emit uses converted usage)
-                chat_response = self._convert_to_chat_response(
-                    response, model=model, diagnostic_echoes=diagnostic_echoes
                 )
 
             elapsed_ms = int((time.time() - start_time) * 1000)
@@ -3667,6 +3708,16 @@ class GeminiProvider:
                     "status": "ok",
                     "duration_ms": elapsed_ms,
                 }
+                if chat_response.finish_reason is not None:
+                    response_payload["finish_reason"] = chat_response.finish_reason
+                if (
+                    not image_request
+                    and isinstance(chat_response.metadata, dict)
+                    and chat_response.metadata.get("gemini_finish_message")
+                ):
+                    response_payload["finish_message"] = chat_response.metadata[
+                        "gemini_finish_message"
+                    ]
                 if self.raw and not _use_streaming:
                     # raw logging: only available on the blocking path
                     response_payload["raw"] = redact_secrets(
@@ -3745,7 +3796,13 @@ class GeminiProvider:
         event_blocks: list[TextContent | ThinkingContent | ToolCallContent] = []
         text_accumulator: list[str] = []
 
-        for part in response.candidates[0].content.parts:
+        candidate0 = response.candidates[0]
+        reason = getattr(candidate0, "finish_reason", None)
+        reason = getattr(reason, "value", reason)
+        content = getattr(candidate0, "content", None)
+        parts = getattr(content, "parts", None) or []
+
+        for part in parts:
             part_text = getattr(part, "text", None)
             if (
                 part_text is None
@@ -3775,7 +3832,11 @@ class GeminiProvider:
                     # NOTE: Do NOT add thinking to text_accumulator - it's internal process, not response content
 
                     # Emit thinking:final event (fire-and-forget, safe if no loop)
-                    if self.coordinator and hasattr(self.coordinator, "hooks"):
+                    if (
+                        reason != "MALFORMED_FUNCTION_CALL"
+                        and self.coordinator
+                        and hasattr(self.coordinator, "hooks")
+                    ):
                         # Skip event emission if no event loop running (sync context)
                         with suppress(RuntimeError):
                             loop = asyncio.get_running_loop()
@@ -3987,13 +4048,19 @@ class GeminiProvider:
 
         combined_text = "\n\n".join(text_accumulator).strip()
 
-        reason = getattr(response.candidates[0], "finish_reason", None)
-        reason = getattr(reason, "value", reason)
+        raw_finish_message = getattr(candidate0, "finish_message", None)
+        safe_finish_message: str | None = None
+        if isinstance(raw_finish_message, str) and raw_finish_message.strip():
+            safe_copy = diagnostic_copy(raw_finish_message, diagnostic_echoes)
+            if isinstance(safe_copy, str) and safe_copy.strip():
+                safe_finish_message = safe_copy.strip()
         finish_reason = None
         if isinstance(reason, str) and reason != "FINISH_REASON_UNSPECIFIED":
             metadata["gemini_finish_reason"] = reason
             finish_reason = {"STOP": "tool_calls" if tool_calls else "stop",
                              "MAX_TOKENS": "length"}.get(reason, reason.lower())
+        if safe_finish_message is not None:
+            metadata["gemini_finish_message"] = safe_finish_message
         if finish_reason == "length" and tool_calls:
             # A capped function call may contain structurally valid but partial
             # arguments. It must not become executable work. Keep the measured
@@ -4002,6 +4069,24 @@ class GeminiProvider:
                 "Gemini function call output reached its output limit",
                 provider=self.name,
                 model=model or None,
+            )
+        if reason == "MALFORMED_FUNCTION_CALL":
+            # A malformed function call must never be returned as a normal
+            # response (nor persist empty seal-only text blocks or partial tool
+            # calls). Keep the measured usage above and raise a retryable error;
+            # streaming callers downgrade retryable to False if visible text
+            # already escaped.
+            detail = (
+                f"Gemini generated a malformed function call: {safe_finish_message}"
+                if safe_finish_message
+                else "Gemini generated a malformed function call"
+            )
+            raise MalformedFunctionCallError(
+                detail,
+                provider=self.name,
+                model=model or None,
+                retryable=True,
+                finish_message=safe_finish_message,
             )
 
         return GeminiChatResponse(
