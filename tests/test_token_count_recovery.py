@@ -696,8 +696,58 @@ async def test_non_transient_httpx_errors_fail_immediately_without_retry(
             True,
             3,
         ),
+        (
+            {
+                "error": {
+                    "code": 429,
+                    "message": "SECRET-free-tier-rpm",
+                    "status": "RESOURCE_EXHAUSTED",
+                    "details": [
+                        {
+                            "@type": "type.googleapis.com/google.rpc.QuotaFailure",
+                            "violations": [
+                                {
+                                    "quotaId": "GenerateRequestsPerMinutePerProjectPerModel-FreeTier"
+                                }
+                            ],
+                        }
+                    ],
+                }
+            },
+            "rate_limit",
+            True,
+            3,
+        ),
+        (
+            {
+                "error": {
+                    "code": 429,
+                    "message": "SECRET-free-tier-tpm",
+                    "status": "RESOURCE_EXHAUSTED",
+                    "details": [
+                        {
+                            "@type": "type.googleapis.com/google.rpc.QuotaFailure",
+                            "violations": [
+                                {
+                                    "quotaId": "GenerateContentInputTokensPerModelPerMinute-FreeTier"
+                                }
+                            ],
+                        }
+                    ],
+                }
+            },
+            "rate_limit",
+            True,
+            3,
+        ),
     ],
-    ids=["billing-disabled", "daily-free-tier", "per-minute-rate-limit"],
+    ids=[
+        "billing-disabled",
+        "daily-free-tier",
+        "per-minute-rate-limit",
+        "free-tier-per-minute-rpm",
+        "free-tier-per-minute-tpm",
+    ],
 )
 async def test_429_distinguishes_confirmed_hard_quota_from_transient_rate_limit(
     monkeypatch: pytest.MonkeyPatch,
@@ -928,3 +978,90 @@ async def test_cancellation_during_active_post_propagates_without_event(
     with pytest.raises(asyncio.CancelledError):
         await task
     assert _unavailable_events(coordinator) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("require_measurement", [False, True], ids=["optional", "strict"])
+async def test_httpx_client_init_value_error_stays_sanitized_without_retry(
+    monkeypatch: pytest.MonkeyPatch,
+    delays: list[float],
+    require_measurement: bool,
+) -> None:
+    calls = 0
+
+    def broken_client_factory(*, timeout: float) -> httpx.AsyncClient:
+        nonlocal calls
+        calls += 1
+        raise ValueError("SECRET-unsupported-proxy-scheme://user:pass@proxy")
+
+    monkeypatch.setattr(httpx, "AsyncClient", broken_client_factory)
+    provider, coordinator = _budget_provider()
+
+    if require_measurement:
+        with pytest.raises(TokenCountError) as caught:
+            await provider.request_budget(
+                _request(), context_estimate=400, require_measurement=True
+            )
+        err = caught.value
+        assert err.retryable is False
+        assert err.context_count_unavailable is False
+        assert err.__cause__ is None and err.__context__ is None
+        assert err.count_failure == {
+            "category": "invalid_request",
+            "retryable": False,
+            "attempts": 1,
+        }
+        assert "SECRET" not in str(err) + json.dumps(err.count_failure)
+    else:
+        assert (
+            await provider.request_budget(
+                _request(), context_estimate=400, require_measurement=False
+            )
+            is None
+        )
+
+    assert calls == 1
+    assert delays == []
+    events = _unavailable_events(coordinator)
+    assert len(events) == 1
+    assert events[0] == {
+        "provider": "gemini",
+        "method": "developer.countTokens",
+        "reason": "http_error",
+        "count_failure": {
+            "category": "invalid_request",
+            "retryable": False,
+            "attempts": 1,
+        },
+    }
+    assert "SECRET" not in json.dumps(events[0])
+
+
+@pytest.mark.asyncio
+async def test_httpx_proxy_error_retries_as_connection(
+    monkeypatch: pytest.MonkeyPatch,
+    delays: list[float],
+) -> None:
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        raise httpx.ProxyError("SECRET-proxy-connect-failed")
+
+    _count_transport(monkeypatch, handler)
+    provider, coordinator = _budget_provider()
+
+    with pytest.raises(TokenCountError) as caught:
+        await provider.request_budget(
+            _request(), context_estimate=400, require_measurement=True
+        )
+    assert calls == 3
+    assert delays == [1.0, 2.0]
+    assert caught.value.count_failure == {
+        "category": "connection",
+        "retryable": True,
+        "attempts": 3,
+    }
+    assert caught.value.context_count_unavailable is True
+    assert "SECRET" not in json.dumps(_unavailable_events(coordinator))

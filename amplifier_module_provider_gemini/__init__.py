@@ -203,7 +203,12 @@ _CORE_QUOTA_ERROR_TYPES: tuple[type[BaseException], ...] = (
     else ()
 )
 _HARD_QUOTA_ERROR_INFO_REASONS = frozenset(
-    {"BILLING_DISABLED", "ACCOUNT_STATE_INVALID", "CONSUMER_SUSPENDED", "QUOTA_EXCEEDED"}
+    {
+        "BILLING_DISABLED",
+        "ACCOUNT_STATE_INVALID",
+        "CONSUMER_SUSPENDED",
+        "RESOURCE_QUOTA_EXCEEDED",
+    }
 )
 
 
@@ -291,8 +296,7 @@ def _is_count_hard_quota_response(response: Any) -> bool:
                 if not isinstance(quota_id, str):
                     continue
                 if any(
-                    marker in quota_id
-                    for marker in ("PerDay", "FreeTier", "Billing", "Daily")
+                    marker in quota_id for marker in ("PerDay", "Billing", "Daily")
                 ):
                     return True
     return False
@@ -2861,7 +2865,28 @@ class GeminiProvider:
             reason: str = _BUDGET_UNAVAILABLE_INVALID_RESPONSE
             http_status: int | None = None
             diagnostic: dict[str, Any] | None = None
-            async with httpx.AsyncClient(timeout=attempt_timeout) as client:
+            init_failed = False
+            try:
+                client = httpx.AsyncClient(timeout=attempt_timeout)
+            except (TypeError, ValueError, httpx.HTTPError):
+                init_failed = True
+            if init_failed:
+                # Client configuration/init errors (e.g., invalid proxy scheme)
+                # must stay inside the sanitized failure boundary without leaking
+                # raw exception text or retrying.
+                return (
+                    None,
+                    _BUDGET_UNAVAILABLE_HTTP_ERROR,
+                    None,
+                    _sanitize_count_failure(
+                        {
+                            "category": "invalid_request",
+                            "retryable": False,
+                            "attempts": attempt,
+                        }
+                    ),
+                )
+            async with client:
                 # Admission/revocation checks must run after any previous
                 # backoff and client setup, immediately before wire I/O, and
                 # outside the retry-catching handler so guard errors never get
@@ -2924,7 +2949,7 @@ class GeminiProvider:
                     )
                     if attempt < _COUNT_MAX_ATTEMPTS:
                         delay = float(2 ** (attempt - 1))
-                except (httpx.NetworkError, httpx.RemoteProtocolError):
+                except (httpx.NetworkError, httpx.RemoteProtocolError, httpx.ProxyError):
                     diagnostic = _sanitize_count_failure(
                         {
                             "category": "connection",

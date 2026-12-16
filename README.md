@@ -741,7 +741,7 @@ Transient count failures (timeouts, network/remote-protocol disconnects, HTTP
 `Retry-After` / `Retry-After-Ms` support (up to `10 s`; excessive or
 unparseable headers stop retries immediately). Non-transient client errors
 (`400`/`401`/`403`/`404`, confirmed hard-quota `429`, undecodable or malformed
-responses) fail on attempt 1 without retrying.
+responses) fail without further retries.
 
 For optional callers (`require_measurement=False`, the default), a missing or
 malformed response, exhausted HTTP failure, or request that cannot be publicly
