@@ -1032,27 +1032,59 @@ _THINKING_LEVEL_TABLE: dict[str, tuple[str, ...] | None] = {
     # Gemini 3.5 family -- verified live: minimal accepted.
     "gemini-3.5-flash": ("minimal", "low", "medium", "high"),
     "gemini-3.5-flash-lite": ("minimal", "low", "medium", "high"),
+    # Gemini 4 family -- supports low/medium/high/xhigh (no minimal).
+    "gemini-4-neon": ("low", "medium", "high", "xhigh"),
+    "gemini-4-carbon": ("low", "medium", "high", "xhigh"),
+    "gemini-4-hydrogen": ("low", "medium", "high", "xhigh"),
+    "gemini-4-argon": ("low", "medium", "high", "xhigh"),
 }
 
 # Fallback range for any gemini-3.x model id not listed above -- new preview
 # ids ship often (gemini-3.1-*, gemini-3.6-flash, etc.). Assume the full
 # range until a live 400 proves a narrower one for that specific id.
 _THINKING_LEVEL_DEFAULT_3X: tuple[str, ...] = ("minimal", "low", "medium", "high")
+_THINKING_LEVEL_DEFAULT_4X: tuple[str, ...] = ("low", "medium", "high", "xhigh")
 
 # Ordinal order used for clamping (lowest to highest amount of thinking).
-_THINKING_LEVEL_ORDER: tuple[str, ...] = ("minimal", "low", "medium", "high")
+_THINKING_LEVEL_ORDER: tuple[str, ...] = ("minimal", "low", "medium", "high", "xhigh")
 
 # reasoning_effort (Amplifier's portable, cross-provider knob) -> the
-# thinking_level it targets. "xhigh"/"max" collapse to "high" -- Gemini has
-# no level above high.
+# thinking_level it targets. Gemini 4 accepts "xhigh"; 3.x models clamp
+# "xhigh" down to "high" via _clamp_thinking_level().
 _EFFORT_TO_LEVEL: dict[str, str] = {
     "minimal": "minimal",
     "low": "low",
     "medium": "medium",
     "high": "high",
-    "xhigh": "high",
-    "max": "high",
+    "xhigh": "xhigh",
+    "max": "xhigh",
 }
+
+
+_GEMINI4_NON_THINKING_MARKERS: tuple[str, ...] = (
+    "image",
+    "embedding",
+    "tts",
+    "live",
+    "imagen",
+    "veo",
+)
+
+
+def _safe_raw_serialize(value: Any) -> Any:
+    """Best-effort JSON-safe copy for diagnostic raw captures; never raises."""
+    try:
+        if hasattr(value, "model_dump"):
+            return value.model_dump(mode="json", exclude_none=True)
+        if isinstance(value, (str, int, float, bool)) or value is None:
+            return value
+        if isinstance(value, dict):
+            return {str(k): _safe_raw_serialize(v) for k, v in value.items()}
+        if isinstance(value, (list, tuple)):
+            return [_safe_raw_serialize(v) for v in value]
+        return repr(value)
+    except Exception:
+        return repr(value)
 
 
 def _supported_thinking_levels(model: str) -> tuple[str, ...] | None:
@@ -1068,8 +1100,12 @@ def _supported_thinking_levels(model: str) -> tuple[str, ...] | None:
         return None
     if model.startswith("gemini-3."):
         return _THINKING_LEVEL_DEFAULT_3X
-    # Unknown family (a future gemini-4.x, a tuned model id, etc.) -- assume
-    # support; a live 400 surfaces clearly rather than degrading silently.
+    if model.startswith(("gemini-4-", "gemini-4.")) and not any(
+        marker in model for marker in _GEMINI4_NON_THINKING_MARKERS
+    ):
+        return _THINKING_LEVEL_DEFAULT_4X
+    # Unknown family (a future generation, tuned model id, etc.) -- assume
+    # 3.x-compatible range; a live 400 surfaces clearly rather than degrading silently.
     return _THINKING_LEVEL_DEFAULT_3X
 
 
@@ -3308,14 +3344,23 @@ class GeminiProvider:
                 "has_system": bool(system_instruction),
             }
             if self.raw:
+                raw_payload: dict[str, Any] = {
+                    "model": model,
+                    "messages": all_messages,
+                    "system_instruction": system_instruction,
+                    "temperature": temperature,
+                    "max_output_tokens": max_tokens,
+                }
+                if config.tools is not None:
+                    raw_payload["tools"] = [
+                        _safe_raw_serialize(t) for t in config.tools
+                    ]
+                if config.thinking_config is not None:
+                    raw_payload["thinking_config"] = _safe_raw_serialize(
+                        config.thinking_config
+                    )
                 request_payload["raw"] = redact_secrets(
-                    diagnostic_copy({
-                        "model": model,
-                        "messages": all_messages,
-                        "system_instruction": system_instruction,
-                        "temperature": temperature,
-                        "max_output_tokens": max_tokens,
-                    }, diagnostic_echoes)
+                    diagnostic_copy(raw_payload, diagnostic_echoes)
                 )
             await self.coordinator.hooks.emit("llm:request", request_payload)
 
