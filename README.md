@@ -711,11 +711,13 @@ The nested `generateContentRequest` carries its own REQUIRED `model` field
 always built from the same selected model as the `:countTokens` endpoint path,
 so the URL and the counted body can never name different models.
 
-When `request_budget()` returns no decision, it also makes a best-effort
+When `request_budget()` cannot produce a native count, it makes a best-effort
 `provider:request_budget_unavailable` observability event carrying
-`provider`, `method`, a fixed `reason` code, and an
-integer `http_status` when one exists. The reason codes are
-`unsupported_model`, `unsupported_route`, `request_plan_unavailable`,
+`provider`, `method`, a fixed `reason` code, an integer `http_status` when one
+exists, and — when an HTTP count attempt ran — a sanitized `count_failure`
+object (`category`, `retryable`, optional `httpStatus`, `attempts`, and a
+validated `requestId` header). The reason codes are `unsupported_model`,
+`unsupported_route`, `request_plan_unavailable`,
 `request_projection_unavailable`, `invalid_output_limit`, `http_error`,
 `invalid_response`, and `model_metadata_unavailable`. The last code identifies a
 failed discovery, not a malformed count response. Exactly one event is emitted
@@ -732,9 +734,23 @@ never increases the discovered window. For `gemini-4-neon`, input and output
 The provider subtracts the final output cap once and declines to count if
 that leaves no room for input.
 
-A missing/malformed response, HTTP failure, or request
-that cannot be publicly serialized returns no budget decision rather than a
-partial native count. This includes the Developer-unsupported or
+Transient count failures (timeouts, network/remote-protocol disconnects, HTTP
+`408`, transient `429`, and `5xx`) are retried inside `request_budget()` up to
+3 attempts with a 30 s per-attempt timeout cap (honoring tighter explicit
+`timeout` configuration), `1 s` / `2 s` exponential backoff, and bounded
+`Retry-After` / `Retry-After-Ms` support (up to `10 s`; excessive or
+unparseable headers stop retries immediately). Non-transient client errors
+(`400`/`401`/`403`/`404`, confirmed hard-quota `429`, undecodable or malformed
+responses) fail on attempt 1 without retrying.
+
+For optional callers (`require_measurement=False`, the default), a missing or
+malformed response, exhausted HTTP failure, or request that cannot be publicly
+serialized returns `None` rather than a partial native count. Strict callers
+passing `require_measurement=True` instead receive `TokenCountError` carrying
+the sanitized `count_failure` dict, `context_count_unavailable=True` for
+transient categories (`timeout`, `connection`, `rate_limit`, `service`), and
+outer `LLMError.retryable=False` so generation retry loops never replay count
+work. Unprojectable requests include the Developer-unsupported or
 transformer-specific `labels`, routing/model-selection, response-schema,
 speech/image/audio, and Model Armor extras. Cancellation propagates without
 starting generation. A model without valid API metadata is unavailable for
