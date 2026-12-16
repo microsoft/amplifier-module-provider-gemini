@@ -7,6 +7,7 @@ __all__ = [
     "FunctionCallTruncationError",
     "GeminiProvider",
     "MalformedFunctionCallError",
+    "TokenCountError",
     "mount",
 ]
 
@@ -41,6 +42,7 @@ from amplifier_core.content_models import TextContent
 from amplifier_core.content_models import ThinkingContent
 from amplifier_core.content_models import ToolCallContent
 from amplifier_core.events import PROVIDER_RETRY
+from amplifier_core import llm_errors as _core_llm_errors
 from amplifier_core.llm_errors import AccessDeniedError
 from amplifier_core.llm_errors import AuthenticationError
 from amplifier_core.llm_errors import ContentFilterError
@@ -178,6 +180,210 @@ _BUDGET_UNAVAILABLE_INVALID_OUTPUT_LIMIT = "invalid_output_limit"
 _BUDGET_UNAVAILABLE_HTTP_ERROR = "http_error"
 _BUDGET_UNAVAILABLE_INVALID_RESPONSE = "invalid_response"
 _BUDGET_UNAVAILABLE_MODEL_METADATA = "model_metadata_unavailable"
+
+# Bounded count-only retry policy for Developer REST countTokens.
+_COUNT_MAX_ATTEMPTS = 3
+_COUNT_ATTEMPT_TIMEOUT = 30.0
+_COUNT_MAX_RETRY_DELAY = 10.0
+_COUNT_TRANSIENT_CATEGORIES = frozenset(
+    {"timeout", "connection", "rate_limit", "service"}
+)
+_COUNT_FAILURE_CATEGORIES = _COUNT_TRANSIENT_CATEGORIES | frozenset(
+    {"authentication", "permission", "quota", "invalid_request", "invalid_response"}
+)
+_SAFE_COUNT_REQUEST_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,100}")
+_CORE_NETWORK_ERROR_TYPES: tuple[type[BaseException], ...] = (
+    (_core_llm_errors.NetworkError,)
+    if hasattr(_core_llm_errors, "NetworkError")
+    else ()
+)
+_CORE_QUOTA_ERROR_TYPES: tuple[type[BaseException], ...] = (
+    (_core_llm_errors.QuotaExceededError,)
+    if hasattr(_core_llm_errors, "QuotaExceededError")
+    else ()
+)
+_HARD_QUOTA_ERROR_INFO_REASONS = frozenset(
+    {
+        "BILLING_DISABLED",
+        "ACCOUNT_STATE_INVALID",
+        "CONSUMER_SUSPENDED",
+        "RESOURCE_QUOTA_EXCEEDED",
+    }
+)
+
+
+def _sanitize_count_failure(diagnostic: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Keep only bounded, safe fields for public token-count diagnostics."""
+    raw = diagnostic if isinstance(diagnostic, Mapping) else {}
+    category = raw.get("category")
+    if not isinstance(category, str) or category not in _COUNT_FAILURE_CATEGORIES:
+        category = "invalid_response"
+    retryable = category in _COUNT_TRANSIENT_CATEGORIES
+    result: dict[str, Any] = {"category": category, "retryable": retryable}
+    status = raw.get("httpStatus")
+    if type(status) is int and 400 <= status <= 599:
+        result["httpStatus"] = status
+    attempts = raw.get("attempts")
+    if type(attempts) is int and 1 <= attempts <= _COUNT_MAX_ATTEMPTS:
+        result["attempts"] = attempts
+    request_id = raw.get("requestId")
+    if isinstance(request_id, str) and _SAFE_COUNT_REQUEST_ID_RE.fullmatch(request_id):
+        result["requestId"] = request_id
+    return result
+
+
+class TokenCountError(LLMError):
+    """Bounded diagnostics for a strict caller that requires an exact input count."""
+
+    def __init__(self, diagnostic: Mapping[str, Any]) -> None:
+        self.count_failure = _sanitize_count_failure(diagnostic)
+        self.context_count_unavailable = self.count_failure["retryable"]
+        # The count operation has already exhausted its own retry policy.
+        # Outer generation retry loops must not multiply or replay count work.
+        super().__init__(
+            "Could not check conversation size.",
+            provider="gemini",
+            retryable=False,
+        )
+
+
+def _count_request_id(response: Any) -> str | None:
+    """Extract a validated request ID header from a countTokens HTTP response."""
+    headers = getattr(response, "headers", None)
+    if headers is None or not hasattr(headers, "get"):
+        return None
+    for header in ("x-request-id", "x-goog-request-id"):
+        value = headers.get(header)
+        if isinstance(value, str) and _SAFE_COUNT_REQUEST_ID_RE.fullmatch(value):
+            return value
+    return None
+
+
+def _is_count_hard_quota_response(response: Any) -> bool:
+    """Detect confirmed hard-quota/billing 429s from structured Google RPC details.
+
+    Never returns, logs, or forwards any response body text. Ambiguous or
+    per-minute 429 responses return False so they stay transient ``rate_limit``.
+    """
+    if response is None or not hasattr(response, "json"):
+        return False
+    try:
+        body = response.json()
+    except Exception:
+        return False
+    error_obj = body.get("error") if isinstance(body, dict) else None
+    details = error_obj.get("details") if isinstance(error_obj, dict) else None
+    if not isinstance(details, list):
+        return False
+    for detail in details:
+        if not isinstance(detail, dict):
+            continue
+        type_url = detail.get("@type")
+        if not isinstance(type_url, str):
+            continue
+        if type_url.endswith("/google.rpc.ErrorInfo"):
+            reason = detail.get("reason")
+            if isinstance(reason, str) and reason in _HARD_QUOTA_ERROR_INFO_REASONS:
+                return True
+        elif type_url.endswith("/google.rpc.QuotaFailure"):
+            violations = detail.get("violations")
+            if not isinstance(violations, list):
+                continue
+            for violation in violations:
+                if not isinstance(violation, dict):
+                    continue
+                quota_id = violation.get("quotaId")
+                if not isinstance(quota_id, str):
+                    continue
+                if any(
+                    marker in quota_id for marker in ("PerDay", "Billing", "Daily")
+                ):
+                    return True
+    return False
+
+
+def _classify_count_http_status(
+    status: int | None, response: Any = None
+) -> tuple[str, bool]:
+    """Map a countTokens HTTP status code to a bounded failure category."""
+    if status == 408:
+        return "timeout", True
+    if status == 429:
+        if _is_count_hard_quota_response(response):
+            return "quota", False
+        return "rate_limit", True
+    if status is not None and status >= 500:
+        return "service", True
+    if status == 401:
+        return "authentication", False
+    if status == 403:
+        return "permission", False
+    if status is not None:
+        return "invalid_request", False
+    return "invalid_response", False
+
+
+def _count_retry_delay(response: Any, attempt: int) -> float | None:
+    """Return bounded backoff delay for retryable count failures, or None to stop."""
+    headers = getattr(response, "headers", None)
+    value = headers.get("retry-after-ms") if headers is not None and hasattr(headers, "get") else None
+    seconds = headers.get("retry-after") if headers is not None and hasattr(headers, "get") else None
+    backoff = float(2 ** (attempt - 1))
+    if value is None and seconds is None:
+        return backoff
+    try:
+        delay = float(value) / 1000 if value is not None else float(seconds)
+    except (ValueError, TypeError):
+        # Unknown/date-form server delays must not be retried prematurely.
+        return None
+    return max(backoff, delay) if math.isfinite(delay) and 0 <= delay <= _COUNT_MAX_RETRY_DELAY else None
+
+
+def _classify_catalog_count_failure(error: LLMError) -> dict[str, Any]:
+    """Classify a model-catalog LLMError into a bounded count_failure payload.
+
+    Explicit typed LLMError subclasses take precedence over generic HTTP status
+    fallbacks so transient CDN/proxy 403s (``ProviderUnavailableError``) and
+    ``QuotaExceededError`` (which subclasses ``RateLimitError``) are never
+    misclassified.
+    """
+    raw_status = getattr(error, "status_code", None)
+    status = raw_status if type(raw_status) is int and 400 <= raw_status <= 599 else None
+    if isinstance(error, LLMTimeoutError):
+        category = "timeout"
+    elif _CORE_NETWORK_ERROR_TYPES and isinstance(error, _CORE_NETWORK_ERROR_TYPES):
+        category = "connection"
+    elif _CORE_QUOTA_ERROR_TYPES and isinstance(error, _CORE_QUOTA_ERROR_TYPES):
+        category = "quota"
+    elif isinstance(error, RateLimitError):
+        category = "rate_limit"
+    elif isinstance(error, AccessDeniedError):
+        category = "permission"
+    elif isinstance(error, AuthenticationError):
+        category = "authentication"
+    elif isinstance(error, ProviderUnavailableError):
+        category = "service"
+    elif status == 408:
+        category = "timeout"
+    elif status == 429:
+        category = "rate_limit"
+    elif status is not None and status >= 500:
+        category = "service"
+    elif status == 401:
+        category = "authentication"
+    elif status == 403:
+        category = "permission"
+    elif getattr(error, "retryable", False) is True:
+        category = "service"
+    else:
+        category = "invalid_request"
+    diagnostic: dict[str, Any] = {
+        "category": category,
+        "retryable": category in _COUNT_TRANSIENT_CATEGORIES,
+    }
+    if status is not None:
+        diagnostic["httpStatus"] = status
+    return _sanitize_count_failure(diagnostic)
 
 @dataclass(frozen=True)
 class _ModelLimits:
@@ -1597,7 +1803,11 @@ class GeminiProvider:
         return None
 
     async def _report_request_budget_unavailable(
-        self, reason: str, *, http_status: int | None = None
+        self,
+        reason: str,
+        *,
+        http_status: int | None = None,
+        count_failure: Mapping[str, Any] | None = None,
     ) -> None:
         """Best-effort: publish why this budget call produced no native count.
 
@@ -1615,6 +1825,8 @@ class GeminiProvider:
         }
         if isinstance(http_status, int) and not isinstance(http_status, bool):
             payload["http_status"] = http_status
+        if count_failure is not None:
+            payload["count_failure"] = _sanitize_count_failure(count_failure)
 
         if not (self.coordinator and hasattr(self.coordinator, "hooks")):
             # No observability channel exists: the same safe reason still has
@@ -2601,20 +2813,33 @@ class GeminiProvider:
             request["generationConfig"] = generation_config
         return {"generateContentRequest": request}
 
+    def _count_attempt_timeout(self) -> float:
+        """Bound each individual countTokens attempt while honoring tighter config."""
+        configured = self._count_timeout
+        if (
+            isinstance(configured, (int, float))
+            and not isinstance(configured, bool)
+            and math.isfinite(configured)
+            and configured > 0
+        ):
+            return min(float(configured), _COUNT_ATTEMPT_TIMEOUT)
+        return _COUNT_ATTEMPT_TIMEOUT
+
     async def _count_request_tokens(
         self, plan: _GeminiRequestPlan, *, validate_media=None
-    ) -> tuple[int | None, str | None, int | None]:
+    ) -> tuple[int | None, str | None, int | None, dict[str, Any] | None]:
         """Call the documented Developer REST counter without SDK internals.
 
-        Returns ``(count, reason, http_status)``; exactly one of ``count`` and
-        ``reason`` is ever set. This helper NEVER emits the diagnostic event
-        itself -- it hands the safe reason code back to ``request_budget()``,
-        which is the single reporting site. One failed budget call therefore
-        produces exactly one report, not one per layer.
+        Returns ``(count, reason, http_status, count_failure)``; when ``count``
+        is set, the failure fields are ``None``. This helper NEVER emits the
+        diagnostic event itself -- it hands the safe reason code and optional
+        sanitized ``count_failure`` back to ``request_budget()``, which is the
+        single reporting site. One failed budget call therefore produces
+        exactly one report, not one per layer.
         """
         route_or_model_reason = self._native_counting_unavailable_reason(plan.model)
         if route_or_model_reason is not None:
-            return None, route_or_model_reason, None
+            return None, route_or_model_reason, None, None
         if plan.count_unsupported_reason is not None:
             # plan.count_unsupported_reason is an internal English string kept
             # for local debugging; only the fixed code leaves this module.
@@ -2622,11 +2847,11 @@ class GeminiProvider:
                 "[PROVIDER] Gemini native countTokens is unavailable: %s",
                 plan.count_unsupported_reason,
             )
-            return None, _BUDGET_UNAVAILABLE_REQUEST_PROJECTION, None
+            return None, _BUDGET_UNAVAILABLE_REQUEST_PROJECTION, None, None
         try:
             payload = self._count_request_payload(plan)
         except _UnsupportedCountRequest:
-            return None, _BUDGET_UNAVAILABLE_REQUEST_PROJECTION, None
+            return None, _BUDGET_UNAVAILABLE_REQUEST_PROJECTION, None, None
 
         import httpx
 
@@ -2634,50 +2859,206 @@ class GeminiProvider:
             "https://generativelanguage.googleapis.com/v1beta/models/"
             f"{quote(plan.model, safe='')}:countTokens"
         )
-        try:
-            async with httpx.AsyncClient(timeout=self._count_timeout) as client:
+        attempt_timeout = self._count_attempt_timeout()
+        for attempt in range(1, _COUNT_MAX_ATTEMPTS + 1):
+            delay: float | None = None
+            reason: str = _BUDGET_UNAVAILABLE_INVALID_RESPONSE
+            http_status: int | None = None
+            diagnostic: dict[str, Any] | None = None
+            init_failed = False
+            try:
+                client = httpx.AsyncClient(timeout=attempt_timeout)
+            except (TypeError, ValueError, httpx.HTTPError):
+                init_failed = True
+            if init_failed:
+                # Client configuration/init errors (e.g., invalid proxy scheme)
+                # must stay inside the sanitized failure boundary without leaking
+                # raw exception text or retrying.
+                return (
+                    None,
+                    _BUDGET_UNAVAILABLE_HTTP_ERROR,
+                    None,
+                    _sanitize_count_failure(
+                        {
+                            "category": "invalid_request",
+                            "retryable": False,
+                            "attempts": attempt,
+                        }
+                    ),
+                )
+            async with client:
+                # Admission/revocation checks must run after any previous
+                # backoff and client setup, immediately before wire I/O, and
+                # outside the retry-catching handler so guard errors never get
+                # masked or retried as count failures.
                 if validate_media is not None:
                     validate_media("count")
-                response = await client.post(
-                    endpoint,
-                    headers={"x-goog-api-key": self._api_key},
-                    json=payload,
-                )
-                response.raise_for_status()
-                result = response.json()
-        except asyncio.CancelledError:
-            raise
-        except httpx.HTTPStatusError as exc:
-            # The status code is a safe bounded integer. The response body,
-            # request body, URL and exception text stay unlogged on purpose.
-            status = getattr(getattr(exc, "response", None), "status_code", None)
-            if isinstance(status, bool) or not isinstance(status, int):
-                status = None
-            logger.debug(
-                "[PROVIDER] Gemini native countTokens returned an error status "
-                "(http_status=%s)",
-                status,
-            )
-            return None, _BUDGET_UNAVAILABLE_HTTP_ERROR, status
-        except httpx.HTTPError:
-            logger.debug("[PROVIDER] Gemini native countTokens transport failed")
-            return None, _BUDGET_UNAVAILABLE_HTTP_ERROR, None
-        except (TypeError, ValueError):
-            # Unserializable request payload, or an undecodable response body.
-            logger.debug(
-                "[PROVIDER] Gemini native countTokens produced no decodable result"
-            )
-            return None, _BUDGET_UNAVAILABLE_INVALID_RESPONSE, None
+                try:
+                    async with asyncio.timeout(attempt_timeout):
+                        response = await client.post(
+                            endpoint,
+                            headers={"x-goog-api-key": self._api_key},
+                            json=payload,
+                        )
+                        response.raise_for_status()
+                        result = response.json()
+                except asyncio.CancelledError:
+                    raise
+                except httpx.HTTPStatusError as exc:
+                    # The status code is a safe bounded integer. The response body,
+                    # request body, URL and exception text stay unlogged on purpose.
+                    exc_response = getattr(exc, "response", None)
+                    raw_status = getattr(exc_response, "status_code", None)
+                    status = (
+                        raw_status
+                        if type(raw_status) is int and 400 <= raw_status <= 599
+                        else None
+                    )
+                    category, retryable = _classify_count_http_status(
+                        status, exc_response
+                    )
+                    diagnostic_raw: dict[str, Any] = {
+                        "category": category,
+                        "retryable": retryable,
+                        "attempts": attempt,
+                    }
+                    if status is not None:
+                        diagnostic_raw["httpStatus"] = status
+                    request_id = _count_request_id(exc_response)
+                    if request_id is not None:
+                        diagnostic_raw["requestId"] = request_id
+                    diagnostic = _sanitize_count_failure(diagnostic_raw)
+                    reason = _BUDGET_UNAVAILABLE_HTTP_ERROR
+                    http_status = status
+                    logger.debug(
+                        "[PROVIDER] Gemini native countTokens returned an error status "
+                        "(http_status=%s, attempt=%s)",
+                        status,
+                        attempt,
+                    )
+                    if diagnostic["retryable"] and attempt < _COUNT_MAX_ATTEMPTS:
+                        delay = _count_retry_delay(exc_response, attempt)
+                except (TimeoutError, httpx.TimeoutException):
+                    diagnostic = _sanitize_count_failure(
+                        {"category": "timeout", "retryable": True, "attempts": attempt}
+                    )
+                    reason = _BUDGET_UNAVAILABLE_HTTP_ERROR
+                    logger.debug(
+                        "[PROVIDER] Gemini native countTokens timed out (attempt=%s)",
+                        attempt,
+                    )
+                    if attempt < _COUNT_MAX_ATTEMPTS:
+                        delay = float(2 ** (attempt - 1))
+                except (httpx.NetworkError, httpx.RemoteProtocolError, httpx.ProxyError):
+                    diagnostic = _sanitize_count_failure(
+                        {
+                            "category": "connection",
+                            "retryable": True,
+                            "attempts": attempt,
+                        }
+                    )
+                    reason = _BUDGET_UNAVAILABLE_HTTP_ERROR
+                    logger.debug(
+                        "[PROVIDER] Gemini native countTokens transport failed "
+                        "(attempt=%s)",
+                        attempt,
+                    )
+                    if attempt < _COUNT_MAX_ATTEMPTS:
+                        delay = float(2 ** (attempt - 1))
+                except httpx.DecodingError:
+                    diagnostic = _sanitize_count_failure(
+                        {
+                            "category": "invalid_response",
+                            "retryable": False,
+                            "attempts": attempt,
+                        }
+                    )
+                    reason = _BUDGET_UNAVAILABLE_INVALID_RESPONSE
+                    logger.debug(
+                        "[PROVIDER] Gemini native countTokens returned an undecodable "
+                        "HTTP body"
+                    )
+                except httpx.HTTPError:
+                    # Non-transient client/protocol/configuration HTTPX failures
+                    # (e.g., LocalProtocolError, UnsupportedProtocol, TooManyRedirects).
+                    diagnostic = _sanitize_count_failure(
+                        {
+                            "category": "invalid_request",
+                            "retryable": False,
+                            "attempts": attempt,
+                        }
+                    )
+                    reason = _BUDGET_UNAVAILABLE_HTTP_ERROR
+                    logger.debug(
+                        "[PROVIDER] Gemini native countTokens client request failed "
+                        "(attempt=%s)",
+                        attempt,
+                    )
+                except (TypeError, ValueError):
+                    # Unserializable request payload, or an undecodable response body.
+                    diagnostic = _sanitize_count_failure(
+                        {
+                            "category": "invalid_response",
+                            "retryable": False,
+                            "attempts": attempt,
+                        }
+                    )
+                    reason = _BUDGET_UNAVAILABLE_INVALID_RESPONSE
+                    logger.debug(
+                        "[PROVIDER] Gemini native countTokens produced no decodable result"
+                    )
+                else:
+                    total_tokens = (
+                        result.get("totalTokens") if isinstance(result, dict) else None
+                    )
+                    if (
+                        isinstance(total_tokens, bool)
+                        or not isinstance(total_tokens, int)
+                        or total_tokens < 0
+                    ):
+                        logger.debug(
+                            "[PROVIDER] Gemini countTokens returned no valid totalTokens"
+                        )
+                        diagnostic = _sanitize_count_failure(
+                            {
+                                "category": "invalid_response",
+                                "retryable": False,
+                                "attempts": attempt,
+                            }
+                        )
+                        return (
+                            None,
+                            _BUDGET_UNAVAILABLE_INVALID_RESPONSE,
+                            None,
+                            diagnostic,
+                        )
+                    return total_tokens, None, None, None
 
-        total_tokens = result.get("totalTokens") if isinstance(result, dict) else None
-        if (
-            isinstance(total_tokens, bool)
-            or not isinstance(total_tokens, int)
-            or total_tokens < 0
+            # Exit the exception handler before sleeping or returning so no
+            # httpx exception body is retained through implicit chaining.
+            if delay is None:
+                return None, reason, http_status, diagnostic
+            await asyncio.sleep(delay)
+
+        # Defensive fallback (unreachable with _COUNT_MAX_ATTEMPTS >= 1).
+        return (
+            None,
+            _BUDGET_UNAVAILABLE_INVALID_RESPONSE,
+            None,
+            _sanitize_count_failure({"category": "invalid_response", "retryable": False}),
+        )
+
+    def _preflight_count_failure(self, reason: str) -> dict[str, Any]:
+        """Map a preflight unavailability reason to a bounded count_failure payload."""
+        if reason == _BUDGET_UNAVAILABLE_UNSUPPORTED_ROUTE and (
+            not isinstance(self._api_key, str) or not self._api_key
         ):
-            logger.debug("[PROVIDER] Gemini countTokens returned no valid totalTokens")
-            return None, _BUDGET_UNAVAILABLE_INVALID_RESPONSE, None
-        return total_tokens, None, None
+            return _sanitize_count_failure(
+                {"category": "authentication", "retryable": False}
+            )
+        return _sanitize_count_failure(
+            {"category": "invalid_request", "retryable": False}
+        )
 
     async def request_budget(
         self,
@@ -2685,13 +3066,43 @@ class GeminiProvider:
         *,
         context_estimate: int,
         request_options: Mapping[str, Any] | None = None,
+        require_measurement: bool = False,
         **kwargs: Any,
     ) -> dict[str, Any] | None:
-        """Return one exact Developer API input count when this request supports it."""
+        """Return one exact Developer API input count when this request supports it.
+
+        Optional callers (``require_measurement=False``) receive ``None`` when
+        counting is unavailable. Strict callers (``require_measurement=True``)
+        receive a classified ``TokenCountError`` with bounded ``count_failure``
+        diagnostics and ``context_count_unavailable`` set for transient outages.
+        """
         if isinstance(context_estimate, bool) or not isinstance(context_estimate, int):
             raise ValueError("context_estimate must be a nonnegative integer")
         if context_estimate < 0:
             raise ValueError("context_estimate must be a nonnegative integer")
+
+        async def _unavailable(
+            reason: str,
+            *,
+            http_status: int | None = None,
+            event_count_failure: Mapping[str, Any] | None = None,
+            strict_count_failure: Mapping[str, Any] | None = None,
+        ) -> None:
+            await self._report_request_budget_unavailable(
+                reason,
+                http_status=http_status,
+                count_failure=event_count_failure,
+            )
+            if require_measurement:
+                diagnostic = (
+                    strict_count_failure
+                    if strict_count_failure is not None
+                    else event_count_failure
+                    if event_count_failure is not None
+                    else self._preflight_count_failure(reason)
+                )
+                raise TokenCountError(diagnostic) from None
+            return None
 
         options = self._merge_request_options(request_options, kwargs)
         validate_media = self._media_attempt_guard(request, options)
@@ -2703,20 +3114,23 @@ class GeminiProvider:
             and isinstance(self._api_key, str) and self._api_key
             and self._chat_image_route()
         ):
+            catalog_failure: dict[str, Any] | None = None
             try:
                 await self._model_catalog()
-            except LLMError:
-                await self._report_request_budget_unavailable(
-                    _BUDGET_UNAVAILABLE_MODEL_METADATA
+            except LLMError as exc:
+                catalog_failure = _classify_catalog_count_failure(exc)
+            if catalog_failure is not None:
+                return await _unavailable(
+                    _BUDGET_UNAVAILABLE_MODEL_METADATA,
+                    strict_count_failure=catalog_failure,
                 )
-                return None
         reason = self._native_counting_unavailable_reason(selected_model)
         if reason is not None:
-            await self._report_request_budget_unavailable(reason)
-            return None
+            return await _unavailable(reason)
         # `complete()` repairs incomplete tool pairs before it builds the
         # wire request. Plan the same repair on a deep copy: probing must not
         # mutate conversation history or mark an uncommitted repair as done.
+        plan_failed = False
         try:
             planned_request = request.model_copy(deep=True)
             self._repair_missing_tool_results(planned_request, record_repairs=False)
@@ -2727,14 +3141,12 @@ class GeminiProvider:
             logger.debug(
                 "[PROVIDER] Gemini native countTokens request plan was unavailable"
             )
-            await self._report_request_budget_unavailable(
-                _BUDGET_UNAVAILABLE_REQUEST_PLAN
-            )
-            return None
+            plan_failed = True
+        if plan_failed:
+            return await _unavailable(_BUDGET_UNAVAILABLE_REQUEST_PLAN)
         reason = self._native_counting_unavailable_reason(plan.model)
         if reason is not None:
-            await self._report_request_budget_unavailable(reason)
-            return None
+            return await _unavailable(reason)
         limits = self._count_limits(plan.model)
         shared_window = plan.model == "gemini-4-neon"
         max_output_tokens = getattr(plan.config, "max_output_tokens", None)
@@ -2744,19 +3156,16 @@ class GeminiProvider:
             or max_output_tokens <= 0
             or (shared_window and max_output_tokens >= limits.context_window)
         ):
-            await self._report_request_budget_unavailable(
-                _BUDGET_UNAVAILABLE_INVALID_OUTPUT_LIMIT
-            )
-            return None
-        count, reason, http_status = await self._count_request_tokens(
+            return await _unavailable(_BUDGET_UNAVAILABLE_INVALID_OUTPUT_LIMIT)
+        count, reason, http_status, count_failure = await self._count_request_tokens(
             plan, validate_media=validate_media
         )
         if count is None:
-            await self._report_request_budget_unavailable(
+            return await _unavailable(
                 reason or _BUDGET_UNAVAILABLE_INVALID_RESPONSE,
                 http_status=http_status,
+                event_count_failure=count_failure,
             )
-            return None
 
         input_limit = limits.context_window
         if shared_window:
