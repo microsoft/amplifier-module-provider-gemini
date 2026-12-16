@@ -111,6 +111,65 @@ def test_37_flash_supports_low_medium_high_but_not_minimal():
     assert _supported_thinking_levels("gemini-3.7-flash") == ("low", "medium", "high")
 
 
+def test_gemini4_xhigh_effort_preserves_xhigh_level():
+    """Gemini 4 models accept xhigh and clamp minimal up to low; 3.x models clamp xhigh/max -> high."""
+    provider = _make_provider()
+    cfg4_xhigh = _run_complete(
+        provider, _make_request(reasoning_effort="xhigh"), model="gemini-4-neon"
+    )
+    assert cfg4_xhigh.thinking_config is not None
+    assert cfg4_xhigh.thinking_config.thinking_level.value.lower() == "xhigh"
+
+    cfg4_min = _run_complete(
+        provider, _make_request(reasoning_effort="minimal"), model="gemini-4-neon"
+    )
+    assert cfg4_min.thinking_config is not None
+    assert cfg4_min.thinking_config.thinking_level.value.lower() == "low"
+
+    for model3 in ("gemini-3-pro-preview", "gemini-3.5-flash", "gemini-3.7-flash"):
+        for eff in ("xhigh", "max"):
+            cfg3 = _run_complete(
+                provider, _make_request(reasoning_effort=eff), model=model3
+            )
+            assert cfg3.thinking_config is not None
+            assert cfg3.thinking_config.thinking_level.value.lower() == "high"
+
+
+def test_raw_llm_request_event_includes_tools_and_thinking_config():
+    """When raw=True, llm:request captures tools and thinking_config; raw=False omits raw."""
+    from amplifier_core.message_models import ToolSpec
+
+    provider = GeminiProvider(
+        api_key="test-key",
+        config={"max_retries": 0, "use_streaming": False, "raw": True},
+    )
+    coord = FakeCoordinator()
+    provider.coordinator = cast(ModuleCoordinator, coord)
+    req = ChatRequest(
+        messages=[Message(role="user", content="Hello")],
+        tools=[ToolSpec(name="ping", description="Ping", parameters={"type": "object"})],
+        reasoning_effort="high",
+    )
+    _run_complete(provider, req, model="gemini-4-neon")
+    llm_reqs = [p for name, p in coord.hooks.events if name == "llm:request"]
+    assert len(llm_reqs) == 1
+    raw = llm_reqs[0]["raw"]
+    assert "tools" in raw and len(raw["tools"]) >= 1
+    assert "thinking_config" in raw
+    assert str(raw["thinking_config"].get("thinking_level", "")).lower().endswith("high")
+
+    provider_no_raw = GeminiProvider(
+        api_key="test-key",
+        config={"max_retries": 0, "use_streaming": False, "raw": False},
+    )
+    coord2 = FakeCoordinator()
+    provider_no_raw.coordinator = cast(ModuleCoordinator, coord2)
+    _run_complete(provider_no_raw, req, model="gemini-4-neon")
+    llm_reqs2 = [p for name, p in coord2.hooks.events if name == "llm:request"]
+    assert len(llm_reqs2) == 1
+    assert "raw" not in llm_reqs2[0]
+
+
 def test_35_family_supports_full_range_including_minimal():
     """Verified live: minimal accepted on gemini-3.5-flash(-lite)."""
     assert _supported_thinking_levels("gemini-3.5-flash") == (
@@ -136,11 +195,27 @@ def test_unknown_3x_model_falls_back_to_full_range():
     )
 
 
+def test_4x_family_supports_low_through_xhigh_without_minimal():
+    """Gemini 4 text models support low/medium/high/xhigh (no minimal), while
+    gemini-40-* and non-thinking variants (image/embedding/tts) do not match 4.x."""
+    expected = ("low", "medium", "high", "xhigh")
+    for model in (
+        "gemini-4-neon",
+        "gemini-4-carbon",
+        "gemini-4-hydrogen",
+        "gemini-4-argon",
+        "gemini-4.0-flash",
+    ):
+        assert _supported_thinking_levels(model) == expected
+    for non_4x in ("gemini-40-preview", "gemini-4-image", "gemini-4-embedding", "gemini-4-tts"):
+        assert _supported_thinking_levels(non_4x) != expected
+
+
 def test_unknown_family_defaults_to_full_range():
-    """A future gemini-4.x (or anything outside 2.x/3.x) is assumed to support
-    thinking_level -- a live 400 will surface clearly rather than degrading
+    """A future unknown generation (outside 2.x/3.x/4.x) falls back to the 3.x
+    thinking_level range so a live 400 surfaces clearly rather than degrading
     silently."""
-    assert _supported_thinking_levels("gemini-4.0-flash") == (
+    assert _supported_thinking_levels("gemini-9.0-hypothetical") == (
         "minimal",
         "low",
         "medium",
