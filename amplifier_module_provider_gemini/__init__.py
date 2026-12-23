@@ -60,6 +60,9 @@ from ._cost import compute_cost
 from ._model_listing import (
     DEFAULT_FILTERS,
     ModelFilters,
+    chat_eligible_model_ids,
+    is_model_pattern,
+    resolve_model_pattern,
     selector_schema,
     tier_capabilities,
 )
@@ -733,6 +736,32 @@ _CLOUDFLARE_403_WARNING = (
     "with no details). Treating as transient — will retry."
 )
 
+# Public family-tracking patterns advertised in get_model_list_info() so hosts
+# and UIs can offer "Latest <Family>" options without hardcoding Gemini family
+# names.
+_FAMILY_TRACK_SPECS: tuple[tuple[str, str, str], ...] = (
+    ("gemini-*-neon", "neon", "Latest Neon"),
+    ("gemini-*-hydrogen", "hydrogen", "Latest Hydrogen"),
+    ("gemini-*-carbon", "carbon", "Latest Carbon"),
+    ("gemini-*-argon", "argon", "Latest Argon"),
+    ("gemini-*-flash", "flash", "Latest Flash"),
+    ("gemini-*-flash-lite", "flash-lite", "Latest Flash-Lite"),
+    ("gemini-*-pro", "pro", "Latest Pro"),
+)
+
+# Known Gemini chat models used as an offline static backstop before live model
+# discovery runs (or if best-effort discovery fails during mount()). Once live
+# discovery succeeds, pattern resolution consults ONLY live discovered chat
+# models so absent families are never fabricated from this list.
+_STATIC_PATTERN_FALLBACK_MODELS: tuple[str, ...] = (
+    "gemini-4-neon",
+    "gemini-4-hydrogen",
+    "gemini-4-carbon",
+    "gemini-4-argon",
+    "gemini-3.8-flash",
+    "gemini-3.5-flash-lite",
+)
+
 
 async def mount(coordinator: ModuleCoordinator, config: dict[str, Any] | None = None):
     """
@@ -785,6 +814,8 @@ async def mount(coordinator: ModuleCoordinator, config: dict[str, Any] | None = 
 
     release_images = lambda: None
     try:
+        if is_model_pattern(provider.default_model):
+            await provider._pin_default_model_pattern()
         release_images = register_image_backend(coordinator, provider, config)
         await coordinator.mount("providers", provider, name="gemini")
     except BaseException:
@@ -1548,6 +1579,11 @@ class GeminiProvider:
         self._model_metadata: dict[str, dict[str, Any]] | None = None
         self._model_metadata_error: LLMError | None = None
         self._model_metadata_lock = asyncio.Lock()
+        self._discovered_chat_models: tuple[str, ...] = ()
+        self._chat_models_discovered = False
+        self._pattern_discovery_attempted = False
+        self._resolved_model_patterns: dict[str, str] = {}
+        self._pattern_resolution_lock = asyncio.Lock()
         self._overflow_feedback_owner = object()
         self._add_cost = (
             add_cost if add_cost is not None else lambda cost, model=None: None
@@ -1763,7 +1799,12 @@ class GeminiProvider:
         self, *, request: ChatRequest, model: str | None, request_options=None
     ) -> dict[str, Any]:
         """Describe only the original message positions the adapter can hydrate."""
-        selected = (request_options or {}).get("model", model or self.default_model)
+        raw_selected = (request_options or {}).get("model", model or self.default_model)
+        selected = (
+            self._resolve_model_sync_or_none(raw_selected)
+            if isinstance(raw_selected, str)
+            else raw_selected
+        )
         positions = []
         mimes = IMAGE_MIME_TYPES
         if (
@@ -1799,20 +1840,34 @@ class GeminiProvider:
 
     def _model_limits(self, model: str) -> _ModelLimits | None:
         """Read only the exact model's authentic, complete API limits."""
-        record = (self._model_metadata or {}).get(model, {})
+        resolved = (
+            self._resolve_model_sync_or_none(model)
+            if isinstance(model, str)
+            else model
+        )
+        if not isinstance(resolved, str):
+            return None
+        record = (self._model_metadata or {}).get(resolved, {})
         limits = (record.get("context_window"), record.get("max_output_tokens"))
         if all(type(value) is int and value > 0 for value in limits):
             return _ModelLimits(*limits)
         return None
 
     def _count_limits(self, model: str) -> _ModelLimits | None:
-        record = (self._model_metadata or {}).get(model, {})
+        resolved = (
+            self._resolve_model_sync_or_none(model)
+            if isinstance(model, str)
+            else model
+        )
+        if not isinstance(resolved, str):
+            return None
+        record = (self._model_metadata or {}).get(resolved, {})
         methods = record.get("generation_methods", [])
         if (
             "countTokens" in methods
             and {"generateContent", "streamGenerateContent"}.intersection(methods)
         ):
-            return self._model_limits(model)
+            return self._model_limits(resolved)
         return None
 
     def _native_counting_unavailable_reason(self, model: Any) -> str | None:
@@ -1825,6 +1880,7 @@ class GeminiProvider:
         """
         if (
             not isinstance(model, str)
+            or is_model_pattern(model)
             or not model.startswith("gemini-")
         ):
             return _BUDGET_UNAVAILABLE_UNSUPPORTED_MODEL
@@ -1895,9 +1951,10 @@ class GeminiProvider:
         explicitly refreshes it. Keep the budgeting method discoverable before
         that first load so a cold chat can reach its async discovery boundary.
         """
-        limits = self._model_limits(self.default_model)
+        resolved_default = self._resolve_model_sync(self.default_model)
+        limits = self._model_limits(resolved_default)
         defaults = {
-            "model": self.default_model,
+            "model": resolved_default,
             "temperature": 0.7,
             "timeout": None,
         }
@@ -1912,10 +1969,12 @@ class GeminiProvider:
         # The adapter is Developer API-only. Individual request shapes still
         # return no decision when their public serialization cannot be counted.
         if (
-            isinstance(self.default_model, str) and self.default_model.startswith("gemini-")
+            isinstance(resolved_default, str)
+            and not is_model_pattern(resolved_default)
+            and resolved_default.startswith("gemini-")
             and isinstance(self._api_key, str) and self._api_key
             and self._chat_image_route()
-            and (self._model_metadata is None or self._count_limits(self.default_model) is not None)
+            and (self._model_metadata is None or self._count_limits(resolved_default) is not None)
         ):
             capabilities.extend(["request_budget", "request_budget:provider_count"])
         return ProviderInfo(
@@ -1960,17 +2019,175 @@ class GeminiProvider:
 
         return await generate(self, request, plan=plan)
 
+    def _family_tracks(self) -> list[dict[str, Any]]:
+        """Metadata for family-tracking model patterns without network I/O."""
+        tracks: list[dict[str, Any]] = []
+        if self._chat_models_discovered:
+            candidates = self._discovered_chat_models
+            source = "live"
+        else:
+            candidates = _STATIC_PATTERN_FALLBACK_MODELS
+            source = "static"
+        for pattern, family, display_name in _FAMILY_TRACK_SPECS:
+            resolved = resolve_model_pattern(pattern, candidates)
+            if isinstance(resolved, str) and resolved:
+                tracks.append(
+                    {
+                        "id": pattern,
+                        "family": family,
+                        "display_name": display_name,
+                        "resolved_model": resolved,
+                        "source": source,
+                    }
+                )
+        return tracks
+
     def get_model_list_info(self) -> dict[str, Any]:
         """Describe the optional selector extension without API I/O."""
         return {
             "version": 1,
             "source": "provider-api",
+            "family_tracks": self._family_tracks(),
             "filters_keyword": "filters",
             "filters_schema": selector_schema(),
             "default_filters": self._model_filters.as_dict(),
             "unfiltered": {},
             "override": "replace",
         }
+
+    def _resolve_model_sync_or_none(self, model_id: str) -> str | None:
+        """Pure/synchronous glob resolution returning None when unmatched.
+
+        Explicit concrete model IDs are returned untouched. Glob patterns consult:
+          1. session-pinned pattern cache (from prior live async resolution)
+          2. live chat-eligible models discovered by list_models() / _model_catalog()
+             (strict: when live discovery has run, unmatched patterns return None
+             rather than fabricating static availability)
+          3. static offline family backstop (only before live discovery)
+        """
+        if not is_model_pattern(model_id):
+            return model_id
+        cached = self._resolved_model_patterns.get(model_id)
+        if cached is not None:
+            return cached
+        if self._chat_models_discovered:
+            return resolve_model_pattern(model_id, self._discovered_chat_models)
+        return resolve_model_pattern(model_id, _STATIC_PATTERN_FALLBACK_MODELS)
+
+    def _resolve_model_sync(self, model_id: str) -> str:
+        """Pure/synchronous resolution for glob model patterns; no network I/O."""
+        resolved = self._resolve_model_sync_or_none(model_id)
+        return model_id if resolved is None else resolved
+
+    async def _warm_pattern_discovery(self) -> None:
+        """One best-effort discovery pass to learn live chat models for pattern resolution.
+
+        Single attempt (max_retries=0) under a short timeout so an outage during
+        mount() falls back cleanly to static models without poisoning
+        ``_model_metadata_error``. Cancellation leaves discovery unattempted so
+        a subsequent call can retry cleanly.
+        """
+        if self._chat_models_discovered or self._pattern_discovery_attempted:
+            return
+        try:
+            async with asyncio.timeout(10.0):
+                async with self._model_metadata_lock:
+                    if self._chat_models_discovered:
+                        self._pattern_discovery_attempted = True
+                        return
+                    models = await self._list_models_from_api(
+                        retry_config=RetryConfig(
+                            max_retries=0,
+                            initial_delay=self._retry_config.initial_delay,
+                            max_delay=self._retry_config.max_delay,
+                            jitter=bool(self._retry_config.jitter),
+                        )
+                    )
+                    self._model_metadata = {model["id"]: model for model in models}
+                    self._model_metadata_error = None
+                    self._discovered_chat_models = chat_eligible_model_ids(models)
+                    self._chat_models_discovered = True
+        except Exception as exc:  # noqa: BLE001 -- best-effort discovery only
+            self._pattern_discovery_attempted = True
+            logger.debug(
+                "[PROVIDER] Could not refresh Gemini model catalog for pattern "
+                "resolution (%s: %s); falling back to static models.",
+                type(exc).__name__,
+                exc,
+            )
+        else:
+            self._pattern_discovery_attempted = True
+
+    async def _resolve_model_pattern_async(
+        self, model_id: str, *, strict: bool = True
+    ) -> str | None:
+        """Resolve a glob model pattern once per provider instance and pin live hits.
+
+        Concrete IDs are returned verbatim. Glob patterns reuse any completed
+        live discovery (or perform one best-effort discovery pass) and pin live
+        resolutions for the lifetime of this provider instance. When live
+        discovery has not succeeded, static known models are returned unpinned
+        so the first real chat/discovery still resolves against the live catalog.
+
+        When ``strict=True`` (inference paths), raises a non-retryable
+        ``InvalidRequestError`` if the pattern matches nothing, so raw wildcards
+        never reach the Gemini API.
+        """
+        if not is_model_pattern(model_id):
+            return model_id
+        cached = self._resolved_model_patterns.get(model_id)
+        if cached is not None:
+            return cached
+        async with self._pattern_resolution_lock:
+            cached = self._resolved_model_patterns.get(model_id)
+            if cached is not None:
+                return cached
+            if not self._chat_models_discovered and not self._pattern_discovery_attempted:
+                await self._warm_pattern_discovery()
+            resolved = self._resolve_model_sync_or_none(model_id)
+            if resolved is not None:
+                if self._chat_models_discovered:
+                    self._resolved_model_patterns[model_id] = resolved
+                    logger.info(
+                        "[PROVIDER] Resolved Gemini model pattern %r -> %r (session-pinned)",
+                        model_id,
+                        resolved,
+                    )
+                else:
+                    logger.info(
+                        "[PROVIDER] Resolved Gemini model pattern %r -> %r (static fallback, unpinned)",
+                        model_id,
+                        resolved,
+                    )
+                return resolved
+        if strict:
+            raise InvalidRequestError(
+                f"Model pattern {model_id!r} matched no available or fallback models.",
+                provider="gemini",
+                model=model_id,
+                status_code=400,
+                retryable=False,
+            )
+        logger.warning(
+            "[PROVIDER] Gemini model pattern %r matched no available or fallback models.",
+            model_id,
+        )
+        return None
+
+    async def _pin_default_model_pattern(self) -> str:
+        """Resolve and pin a glob ``default_model`` from live discovery (typically during mount())."""
+        configured = self.default_model
+        if not is_model_pattern(configured):
+            return configured
+        resolved = await self._resolve_model_pattern_async(configured, strict=False)
+        if (
+            self._chat_models_discovered
+            and resolved is not None
+            and not is_model_pattern(resolved)
+        ):
+            self.default_model = resolved
+            return resolved
+        return configured
 
     async def _fetch_discovery_models(self) -> list[dict[str, Any]]:
         """Read every raw page through the configured SDK account and route.
@@ -2074,7 +2291,9 @@ class GeminiProvider:
             seen_tokens.add(next_token)
             page_token = next_token
 
-    async def _list_models_from_api(self) -> list[dict[str, Any]]:
+    async def _list_models_from_api(
+        self, *, retry_config: RetryConfig | None = None
+    ) -> list[dict[str, Any]]:
         """Fetch a complete inventory with shared SDK error translation.
 
         The query is retried with the same shared retry_with_backoff()/
@@ -2095,6 +2314,9 @@ class GeminiProvider:
         that drifted out of sync with actual Google releases and silently
         masked API outages. Removed 2026-04-22.
         """
+        effective_retry_config = (
+            retry_config if retry_config is not None else self._retry_config
+        )
 
         async def _do_list_models() -> list[Any]:
             """Single API call attempt with SDK -> kernel error translation.
@@ -2126,7 +2348,7 @@ class GeminiProvider:
                             retryable = True
                             if (
                                 retry_after_val is not None
-                                and retry_after_val > self._retry_config.max_delay
+                                and retry_after_val > effective_retry_config.max_delay
                             ):
                                 retryable = False
                             raise RateLimitError(
@@ -2181,7 +2403,7 @@ class GeminiProvider:
                         retryable = True
                         if (
                             retry_after_val is not None
-                            and retry_after_val > self._retry_config.max_delay
+                            and retry_after_val > effective_retry_config.max_delay
                         ):
                             retryable = False
                         raise RateLimitError(
@@ -2248,7 +2470,7 @@ class GeminiProvider:
                     {
                         "provider": "gemini",
                         "attempt": attempt,
-                        "max_retries": self._retry_config.max_retries,
+                        "max_retries": effective_retry_config.max_retries,
                         "delay": delay,
                         "error_type": type(error).__name__,
                         "error_message": str(error),
@@ -2257,7 +2479,7 @@ class GeminiProvider:
 
         return await retry_with_backoff(
             _do_list_models,
-            self._retry_config,
+            effective_retry_config,
             on_retry=_on_retry,
         )
 
@@ -2268,6 +2490,8 @@ class GeminiProvider:
                 if refresh or self._model_metadata is None:
                     self._model_metadata = None
                     self._model_metadata_error = None
+                    self._discovered_chat_models = ()
+                    self._chat_models_discovered = False
                     try:
                         models = await self._list_models_from_api()
                     except LLMError as error:
@@ -2277,6 +2501,8 @@ class GeminiProvider:
                         self._model_metadata_error = error
                     else:
                         self._model_metadata = {model["id"]: model for model in models}
+                        self._discovered_chat_models = chat_eligible_model_ids(models)
+                        self._chat_models_discovered = True
         if self._model_metadata_error is not None:
             # Reusing a failed snapshot must not accumulate caller tracebacks
             # or expose the SDK's transport exception chain.
@@ -2684,7 +2910,20 @@ class GeminiProvider:
                     ],
                 }
             )
-        model = kwargs.get("model", self.default_model)
+        raw_model = kwargs.get("model", self.default_model)
+        if isinstance(raw_model, str) and is_model_pattern(raw_model):
+            resolved_model = self._resolve_model_sync_or_none(raw_model)
+            if resolved_model is None:
+                raise InvalidRequestError(
+                    f"Model pattern {raw_model!r} matched no available or fallback models.",
+                    provider="gemini",
+                    model=raw_model,
+                    status_code=400,
+                    retryable=False,
+                )
+            model = resolved_model
+        else:
+            model = raw_model
         _, conversation_messages = self._convert_messages(
             [message.model_dump() for message in conversation], model=model
         )
@@ -3144,11 +3383,16 @@ class GeminiProvider:
         validate_media = self._media_attempt_guard(request, options)
         validate_media("count")
         selected_model = options.get("model", self.default_model)
+        is_pattern = isinstance(selected_model, str) and is_model_pattern(selected_model)
+        can_discover_for_count = (
+            isinstance(self._api_key, str)
+            and bool(self._api_key)
+            and self._chat_image_route()
+        )
         if (
             isinstance(selected_model, str)
-            and selected_model.startswith("gemini-")
-            and isinstance(self._api_key, str) and self._api_key
-            and self._chat_image_route()
+            and (selected_model.startswith("gemini-") or is_pattern)
+            and can_discover_for_count
         ):
             catalog_failure: dict[str, Any] | None = None
             try:
@@ -3160,6 +3404,16 @@ class GeminiProvider:
                     _BUDGET_UNAVAILABLE_MODEL_METADATA,
                     strict_count_failure=catalog_failure,
                 )
+        if is_pattern:
+            resolved_model = (
+                await self._resolve_model_pattern_async(selected_model, strict=False)
+                if can_discover_for_count
+                else self._resolve_model_sync_or_none(selected_model)
+            )
+            if resolved_model is None:
+                return await _unavailable(_BUDGET_UNAVAILABLE_UNSUPPORTED_MODEL)
+            selected_model = resolved_model
+            options = {**options, "model": resolved_model}
         reason = self._native_counting_unavailable_reason(selected_model)
         if reason is not None:
             return await _unavailable(reason)
@@ -3314,6 +3568,13 @@ class GeminiProvider:
             return str(exc) or f"{type(exc).__name__}: (no message)"
 
         await self._model_catalog()
+        raw_model = kwargs.get("model", self.default_model)
+        if isinstance(raw_model, str) and is_model_pattern(raw_model):
+            resolved_model = await self._resolve_model_pattern_async(
+                raw_model, strict=True
+            )
+            assert resolved_model is not None
+            kwargs = {**kwargs, "model": resolved_model}
         try:
             plan = self._build_request_plan(
                 request, warn_on_extra=not image_request, **kwargs
@@ -4744,8 +5005,8 @@ class GeminiProvider:
         gemini_contents = []
         tool_names: dict[str, str] = {}
         # This selects an API compatibility rule, never history provenance.
-        import_signatures = _requires_function_call_signatures(model or self.default_model)
-        selected_model = model or self.default_model
+        selected_model = self._resolve_model_sync(model or self.default_model)
+        import_signatures = _requires_function_call_signatures(selected_model)
         # Preserve the provider's retained route decision once it owns a client.
         # An injected client has no established Developer API route; controlled
         # fixtures can bind it using the existing count-route witness.
@@ -5041,6 +5302,9 @@ class GeminiProvider:
         client = self._client
         self._model_metadata = None
         self._model_metadata_error = None
+        self._discovered_chat_models = ()
+        self._chat_models_discovered = False
+        self._pattern_discovery_attempted = False
         self._count_route_client = None
         self._client_uses_canonical_developer_route = None
         if client is None:

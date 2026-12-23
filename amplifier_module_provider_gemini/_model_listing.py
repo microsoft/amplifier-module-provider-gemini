@@ -5,7 +5,7 @@ Gemini adds explicit chat_only/latest_per_tier policy; {} disables both.
 """
 
 import re
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from fnmatch import fnmatchcase
 from typing import Any
@@ -21,12 +21,64 @@ _FAMILY = re.compile(
     r"(?P<stamp>-(?:\d{4}-\d{2}-\d{2}|\d{2}-\d{4}|\d{2}-\d{2}|\d{3}))?$",
     re.IGNORECASE,
 )
+_RECOGNIZED_CHAT_FAMILY = re.compile(
+    r"^(?P<scope>publishers/google/models/)?gemini-"
+    r"(?P<major>\d+)(?:\.(?P<minor>\d+))?-"
+    r"(?P<tier>flash-lite|flash|pro|neon|hydrogen|carbon|argon)"
+    r"(?P<preview>-(?:preview|exp))?"
+    r"(?P<stamp>-(?:\d{4}-\d{2}-\d{2}|\d{2}-\d{4}|\d{2}-\d{2}|\d{3}))?$",
+    re.IGNORECASE,
+)
 _MEDIA = re.compile(r"(?:^|[-/])(?:image|video|audio|tts|embedding|imagen|veo)(?:[-/]|$)", re.I)
 _CHAT_METHODS = frozenset({"generateContent", "streamGenerateContent"})
 _SCOPE_PREFIX = re.compile(r"^publishers/google/models/", re.IGNORECASE)
 _FLASH_LITE_TIER = re.compile(r"^gemini-(?:.+-)?flash-lite(?:$|[-/])", re.IGNORECASE)
 _FLASH_TIER = re.compile(r"^gemini-(?:.+-)?flash(?:$|[-/])", re.IGNORECASE)
 _FAST_ELEMENT_TIER = re.compile(r"^gemini-4-hydrogen(?:$|[-/])", re.IGNORECASE)
+_GLOB_META = ("*", "?", "[")
+_VERSION_PREFIX = re.compile(
+    r"^gemini-(?P<major>\d+)(?:\.(?P<minor>\d+))?(?:-|$)",
+    re.IGNORECASE,
+)
+_PREVIEW_TOKEN = re.compile(r"(?:^|-)(?:preview|exp)(?:$|-)", re.IGNORECASE)
+_RELEASE_PARTS = re.compile(
+    r"^(?P<base>.+?)"
+    r"(?P<preview>-(?:preview|exp))?"
+    r"(?P<stamp>-(?:\d{4}-\d{2}-\d{2}|\d{2}-\d{4}|\d{2}-\d{2}|\d{3}))?$",
+    re.IGNORECASE,
+)
+
+
+def is_model_pattern(model_id: str) -> bool:
+    """Return True when ``model_id`` contains glob wildcard characters."""
+    return isinstance(model_id, str) and any(ch in model_id for ch in _GLOB_META)
+
+
+def is_chat_eligible_record(record: Mapping[str, Any]) -> bool:
+    """Return True when an API model record is eligible for chat pattern matching."""
+    model_id = record.get("id")
+    if not isinstance(model_id, str) or not model_id:
+        return False
+    if _MEDIA.search(model_id):
+        return False
+    methods = record.get("generation_methods")
+    if methods is not None:
+        return bool(_CHAT_METHODS.intersection(methods))
+    return _RECOGNIZED_CHAT_FAMILY.fullmatch(model_id) is not None
+
+
+def chat_eligible_model_ids(records: Iterable[Mapping[str, Any]]) -> tuple[str, ...]:
+    """Extract unique chat-eligible model IDs from raw API discovery records."""
+    seen: set[str] = set()
+    eligible: list[str] = []
+    for record in records:
+        if not is_chat_eligible_record(record):
+            continue
+        model_id = record["id"]
+        if model_id not in seen:
+            seen.add(model_id)
+            eligible.append(model_id)
+    return tuple(eligible)
 
 
 def tier_capabilities(record: Mapping[str, Any]) -> tuple[str, ...]:
@@ -116,6 +168,99 @@ def _latest(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
             if current is None or version(newer) > version(current):
                 selected.append(newer[0])
     return selected
+
+
+def _parse_release_parts(bare_id: str) -> tuple[str, str, str]:
+    """Split a bare Gemini model ID into ``(base, preview_suffix, stamp_suffix)``."""
+    match = _RELEASE_PARTS.fullmatch(bare_id)
+    if not match:
+        return bare_id, "", ""
+    return match["base"], match["preview"] or "", match["stamp"] or ""
+
+
+def _matches_model_pattern(candidate: str, pattern: str) -> bool:
+    """Match ``candidate`` against glob ``pattern``.
+
+    Strips an optional ``publishers/google/models/`` Vertex AI prefix unless
+    ``pattern`` itself includes that prefix, and matches optional trailing
+    preview/exp and date/number stamp suffixes cleanly so family tracks such as
+    ``gemini-*-pro`` or ``gemini-*-flash`` match dated/preview variants while
+    excluding distinct sub-tiers (e.g. ``-flash-lite`` never matches
+    ``gemini-*-flash``).
+    """
+    pat_lower = pattern.lower()
+    if _SCOPE_PREFIX.match(pattern):
+        scope_match = _SCOPE_PREFIX.match(candidate)
+        if not scope_match:
+            return False
+        scope = scope_match.group(0).lower()
+        bare = candidate[scope_match.end():]
+    else:
+        scope = ""
+        bare = _SCOPE_PREFIX.sub("", candidate)
+    bare_lower = bare.lower()
+    if fnmatchcase(scope + bare_lower, pat_lower):
+        return True
+    base, preview, stamp = _parse_release_parts(bare_lower)
+    if stamp and fnmatchcase(scope + base + preview, pat_lower):
+        return True
+    if (preview or stamp) and fnmatchcase(scope + base, pat_lower):
+        return True
+    return False
+
+
+def _pattern_match_rank(model_id: str) -> tuple[Any, ...]:
+    """Deterministic ranking key for Gemini glob pattern matches.
+
+    Priority order:
+      1. highest ``(major, minor)`` numeric version (versioned over unversioned)
+      2. stable over preview/exp (``-preview``, ``-exp``)
+      3. undated alias over dated/numbered stamp
+         (``-YYYY-MM-DD``, ``-MM-YYYY``, ``-MM-DD``, ``-NNN``)
+      4. highest stamp key, then deterministic tie-breaker
+    """
+    bare_id = _SCOPE_PREFIX.sub("", model_id)
+    version_match = _VERSION_PREFIX.match(bare_id)
+    if version_match:
+        has_version = True
+        version = (int(version_match["major"]), int(version_match["minor"] or 0))
+    else:
+        has_version = False
+        version = (-1, -1)
+    _base, _preview, stamp = _parse_release_parts(bare_id)
+    is_stable = _PREVIEW_TOKEN.search(bare_id) is None
+    is_undated = not stamp
+    stamp_key = _stamp_key(stamp)
+    return (
+        has_version,
+        version,
+        is_stable,
+        is_undated,
+        stamp_key,
+        -len(bare_id),
+        -len(model_id),
+        model_id,
+    )
+
+
+def resolve_model_pattern(
+    pattern: str, available_models: Sequence[str]
+) -> str | None:
+    """Select the highest-ranked chat-eligible concrete model ID matching glob ``pattern``."""
+    if not isinstance(pattern, str) or not pattern:
+        return None
+    matches = [
+        candidate
+        for candidate in available_models
+        if isinstance(candidate, str)
+        and candidate
+        and not is_model_pattern(candidate)
+        and not _MEDIA.search(candidate)
+        and _matches_model_pattern(candidate, pattern)
+    ]
+    if not matches:
+        return None
+    return max(matches, key=_pattern_match_rank)
 
 
 @dataclass(frozen=True)
