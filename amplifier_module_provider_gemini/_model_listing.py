@@ -21,6 +21,14 @@ _FAMILY = re.compile(
     r"(?P<stamp>-(?:\d{4}-\d{2}-\d{2}|\d{2}-\d{4}|\d{2}-\d{2}|\d{3}))?$",
     re.IGNORECASE,
 )
+_RECOGNIZED_CHAT_FAMILY = re.compile(
+    r"^(?P<scope>publishers/google/models/)?gemini-"
+    r"(?P<major>\d+)(?:\.(?P<minor>\d+))?-"
+    r"(?P<tier>flash-lite|flash|pro|neon|hydrogen|carbon|argon)"
+    r"(?P<preview>-(?:preview|exp))?"
+    r"(?P<stamp>-(?:\d{4}-\d{2}-\d{2}|\d{2}-\d{4}|\d{2}-\d{2}|\d{3}))?$",
+    re.IGNORECASE,
+)
 _MEDIA = re.compile(r"(?:^|[-/])(?:image|video|audio|tts|embedding|imagen|veo)(?:[-/]|$)", re.I)
 _CHAT_METHODS = frozenset({"generateContent", "streamGenerateContent"})
 _SCOPE_PREFIX = re.compile(r"^publishers/google/models/", re.IGNORECASE)
@@ -32,6 +40,7 @@ _VERSION_PREFIX = re.compile(
     r"^gemini-(?P<major>\d+)(?:\.(?P<minor>\d+))?(?:-|$)",
     re.IGNORECASE,
 )
+_PREVIEW_TOKEN = re.compile(r"(?:^|-)(?:preview|exp)(?:$|-)", re.IGNORECASE)
 _RELEASE_PARTS = re.compile(
     r"^(?P<base>.+?)"
     r"(?P<preview>-(?:preview|exp))?"
@@ -45,11 +54,6 @@ def is_model_pattern(model_id: str) -> bool:
     return isinstance(model_id, str) and any(ch in model_id for ch in _GLOB_META)
 
 
-def is_media_model(model_id: str) -> bool:
-    """Return True when ``model_id`` matches a non-chat media/embedding name."""
-    return isinstance(model_id, str) and bool(_MEDIA.search(model_id))
-
-
 def is_chat_eligible_record(record: Mapping[str, Any]) -> bool:
     """Return True when an API model record is eligible for chat pattern matching."""
     model_id = record.get("id")
@@ -60,7 +64,7 @@ def is_chat_eligible_record(record: Mapping[str, Any]) -> bool:
     methods = record.get("generation_methods")
     if methods is not None:
         return bool(_CHAT_METHODS.intersection(methods))
-    return True
+    return _RECOGNIZED_CHAT_FAMILY.fullmatch(model_id) is not None
 
 
 def chat_eligible_model_ids(records: Iterable[Mapping[str, Any]]) -> tuple[str, ...]:
@@ -223,8 +227,8 @@ def _pattern_match_rank(model_id: str) -> tuple[Any, ...]:
     else:
         has_version = False
         version = (-1, -1)
-    _base, preview, stamp = _parse_release_parts(bare_id)
-    is_stable = not preview
+    _base, _preview, stamp = _parse_release_parts(bare_id)
+    is_stable = _PREVIEW_TOKEN.search(bare_id) is None
     is_undated = not stamp
     stamp_key = _stamp_key(stamp)
     return (

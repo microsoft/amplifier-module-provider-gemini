@@ -30,6 +30,7 @@ from amplifier_module_provider_gemini._model_listing import (
     is_model_pattern,
     resolve_model_pattern,
 )
+from tests.test_session_media import _image, _text, rig  # noqa: F401
 
 
 def _request(text: str = "hello", **kwargs: Any) -> ChatRequest:
@@ -388,6 +389,32 @@ def test_is_model_pattern(model_id: str, expected: bool) -> None:
             ["gemini-2.5-pro", "gemini-3.1-pro-preview", "gemini-4-pro"],
             "gemini-3.1-pro-preview",
         ),
+        # Mid-string -preview- tokens (e.g. -preview-customtools) rank below stable
+        (
+            "gemini-*-pro*",
+            ["gemini-3.1-pro-preview-customtools", "gemini-3.1-pro"],
+            "gemini-3.1-pro",
+        ),
+        (
+            "gemini-*-pro*",
+            ["gemini-3.1-pro-preview-customtools", "gemini-3.1-pro-001"],
+            "gemini-3.1-pro-001",
+        ),
+        (
+            "gemini-*-pro*",
+            ["gemini-3.1-pro-preview-customtools", "gemini-3.1-pro-2026-05-01"],
+            "gemini-3.1-pro-2026-05-01",
+        ),
+        (
+            "gemini-*-pro*",
+            ["gemini-3.1-pro-preview-customtools", "gemini-3.1-pro-preview"],
+            "gemini-3.1-pro-preview",
+        ),
+        (
+            "gemini-*-pro",
+            ["gemini-3.1-pro-preview-customtools"],
+            None,
+        ),
         # Case-insensitive matching preserves original candidate casing
         (
             "GEMINI-*-FLASH",
@@ -420,17 +447,30 @@ def test_chat_eligible_record_filtering() -> None:
         {"id": "text-embedding-004"},
         {"id": "veo-3"},
         {"id": "imagen-3"},
-        # Vertex records often omit generation_methods
+        # Vertex records often omit generation_methods: accept recognized chat
+        # families only, never arbitrary unknown non-media publisher models.
         {"id": "publishers/google/models/gemini-4-carbon"},
+        {"id": "publishers/google/models/gemini-4-argon"},
+        {"id": "publishers/google/models/gemini-3.5-flash-lite"},
         {"id": "publishers/google/models/gemini-3-pro-image-preview"},
+        {"id": "publishers/google/models/gemini-4-unknown"},
+        {"id": "publishers/google/models/gemma-3-27b-it"},
+        {"id": "publishers/google/models/text-bison-001"},
+        {"id": "custom-publisher-model"},
     ]
     assert is_chat_eligible_record(records[0]) is True
     assert is_chat_eligible_record(records[2]) is False
     assert is_chat_eligible_record(records[5]) is False
+    assert is_chat_eligible_record({"id": "publishers/google/models/gemini-4-unknown"}) is False
+    assert is_chat_eligible_record({"id": "publishers/google/models/gemma-3-27b-it"}) is False
+    assert is_chat_eligible_record({"id": "publishers/google/models/text-bison-001"}) is False
+    assert is_chat_eligible_record({"id": "custom-publisher-model"}) is False
     assert chat_eligible_model_ids(records) == (
         "gemini-4-neon",
         "gemini-4-hydrogen",
         "publishers/google/models/gemini-4-carbon",
+        "publishers/google/models/gemini-4-argon",
+        "publishers/google/models/gemini-3.5-flash-lite",
     )
 
 
@@ -699,11 +739,19 @@ async def test_mount_pins_glob_default_from_live_discovery_and_reuses_catalog(
 
 
 @pytest.mark.asyncio
-async def test_mount_falls_back_to_static_when_discovery_fails(
+async def test_mount_outage_does_not_pin_static_fallback_and_recovers_on_first_chat(
     gemini_wire: _MockGeminiWire,
 ) -> None:
     gemini_wire.model_responses.append(
         httpx.Response(503, json={"error": {"message": "temporary outage"}})
+    )
+    gemini_wire.model_responses.append(
+        {
+            "models": [
+                _model_record("models/gemini-3.8-flash"),
+                _model_record("models/gemini-4.2-flash"),
+            ]
+        }
     )
     coordinator = _MountCoordinator()
     cleanup = await mount(
@@ -718,14 +766,33 @@ async def test_mount_falls_back_to_static_when_discovery_fails(
     assert cleanup is not None
     try:
         provider: GeminiProvider = coordinator.mounted["providers"]["gemini"]
-        # Best-effort mount discovery uses 0 retries (1 GET total) and pins static model
+        # Best-effort mount discovery uses 0 retries (1 GET total) and does NOT
+        # permanently pin the stale static fallback.
         assert len(gemini_wire.model_requests) == 1
-        assert provider.default_model == "gemini-3.8-flash"
+        assert provider.default_model == "gemini-*-flash"
+        assert provider._resolved_model_patterns == {}
         assert provider.get_info().defaults["model"] == "gemini-3.8-flash"
         assert provider.get_model_list_info()["family_tracks"][0]["source"] == "static"
         # Mount failure must NOT poison _model_metadata_error for later requests
         assert provider._model_metadata is None
         assert provider._model_metadata_error is None
+
+        # First real chat discovers the live catalog and resolves/pins gemini-4.2-flash
+        await provider.complete(_request("hello after outage"))
+        assert len(gemini_wire.model_requests) == 2
+        assert len(gemini_wire.generate_requests) == 1
+        assert gemini_wire.generate_requests[0][0].endswith(
+            "/models/gemini-4.2-flash:generateContent"
+        )
+        assert provider._resolved_model_patterns == {"gemini-*-flash": "gemini-4.2-flash"}
+        assert provider.get_info().defaults["model"] == "gemini-4.2-flash"
+
+        # Subsequent turns stay pinned without another discovery call
+        await provider.complete(_request("turn 2"))
+        assert len(gemini_wire.model_requests) == 2
+        assert gemini_wire.generate_requests[1][0].endswith(
+            "/models/gemini-4.2-flash:generateContent"
+        )
     finally:
         await cleanup()
 
@@ -1194,3 +1261,193 @@ async def test_close_resets_live_discovery_snapshot(
     after = {t["id"]: t for t in provider.get_model_list_info()["family_tracks"]}
     assert after["gemini-*-neon"]["source"] == "static"
     assert after["gemini-*-neon"]["resolved_model"] == "gemini-4-neon"
+
+
+# ---------------------------------------------------------------------------
+# 6. Regression tests: session media, empty catalog, streaming, Vertex
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("offline_protocol_catalog")
+@pytest.mark.parametrize("mode", ["explicit_option", "unpinned_default"])
+async def test_session_media_request_budget_with_glob_preserves_witness(
+    rig,  # noqa: F811
+    mode: str,
+) -> None:
+    request = _text(marked=True)
+    request.messages[-1].content.append(_image())
+    if mode == "explicit_option":
+        opts = {"model": "gemini-*-flash"}
+        rig.cap.prepare(request, opts)
+        budget = await rig.provider.request_budget(
+            request, context_estimate=100, request_options=opts
+        )
+        assert opts == {"model": "gemini-*-flash"}
+    else:
+        rig.provider.default_model = "gemini-*-flash"
+        rig.cap.prepare(request)
+        budget = await rig.provider.request_budget(request, context_estimate=100)
+    assert budget is not None
+    assert budget["measurement"]["input_tokens"] == 12
+    assert rig.cap.calls == ["count", "count"]
+    assert len(rig.sent) == 1
+    assert rig.sent[0]["generateContentRequest"]["model"] == "models/gemini-3.8-flash"
+
+
+@pytest.mark.asyncio
+async def test_vertex_unknown_publisher_model_without_methods_excluded_from_live_snapshot(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    wire = _MockGeminiWire(monkeypatch, vertex=True)
+    wire.model_responses.append(
+        {
+            "publisherModels": [
+                _model_record(
+                    "publishers/google/models/gemini-4-neon", omit_methods=True
+                ),
+                _model_record(
+                    "publishers/google/models/gemini-9-unknown-widget",
+                    omit_methods=True,
+                ),
+                _model_record(
+                    "publishers/google/models/text-bison-001", omit_methods=True
+                ),
+            ]
+        }
+    )
+    provider = GeminiProvider(
+        api_key="fixture-key",
+        config={"default_model": "gemini-*-neon", "use_streaming": False, "max_retries": 0},
+    )
+    try:
+        # Unfiltered list_models() still preserves raw publisher records
+        unfiltered = await provider.list_models(filters={})
+        assert {m.id for m in unfiltered} == {
+            "publishers/google/models/gemini-4-neon",
+            "publishers/google/models/gemini-9-unknown-widget",
+            "publishers/google/models/text-bison-001",
+        }
+        # Chat-eligible live snapshot excludes unknown models lacking generation_methods
+        assert provider._discovered_chat_models == (
+            "publishers/google/models/gemini-4-neon",
+        )
+        with pytest.raises(InvalidRequestError) as exc_info:
+            await provider.complete(_request(), model="gemini-*-unknown-widget")
+        assert exc_info.value.retryable is False
+        assert exc_info.value.status_code == 400
+        assert wire.generate_requests == []
+    finally:
+        await provider.close()
+        await wire.aclose()
+
+
+@pytest.mark.asyncio
+async def test_empty_live_catalog_fails_closed_in_complete_and_request_budget(
+    gemini_wire: _MockGeminiWire,
+) -> None:
+    gemini_wire.model_responses.append({"models": []})
+    coordinator = _MountCoordinator()
+    provider = GeminiProvider(
+        api_key="fixture-key",
+        config={
+            "default_model": "gemini-*-flash",
+            "use_streaming": False,
+            "max_retries": 0,
+        },
+        coordinator=coordinator,  # type: ignore[arg-type]
+    )
+    try:
+        with pytest.raises(InvalidRequestError) as exc_info:
+            await provider.complete(_request())
+        assert exc_info.value.retryable is False
+        assert exc_info.value.status_code == 400
+        assert exc_info.value.provider == "gemini"
+        assert exc_info.value.model == "gemini-*-flash"
+        assert gemini_wire.generate_requests == []
+
+        assert await provider.request_budget(_request(), context_estimate=400) is None
+        assert gemini_wire.count_requests == []
+
+        with pytest.raises(TokenCountError) as budget_exc:
+            await provider.request_budget(
+                _request(), context_estimate=400, require_measurement=True
+            )
+        assert budget_exc.value.count_failure["category"] == "invalid_request"
+        assert budget_exc.value.count_failure["retryable"] is False
+        assert gemini_wire.count_requests == []
+        assert len(gemini_wire.model_requests) == 1
+    finally:
+        await provider.close()
+
+
+@pytest.mark.asyncio
+async def test_streaming_complete_resolves_glob_pattern(
+    gemini_wire: _MockGeminiWire,
+) -> None:
+    gemini_wire.model_responses.append(
+        {"models": [_model_record("models/gemini-3.9-flash")]}
+    )
+    sse_body = (
+        f"data: {json.dumps(_generate_payload('streamed ok'))}\n\n"
+    )
+    gemini_wire.generate_responses.append(
+        httpx.Response(
+            200,
+            text=sse_body,
+            headers={"content-type": "text/event-stream"},
+        )
+    )
+    provider = GeminiProvider(
+        api_key="fixture-key",
+        config={
+            "default_model": "gemini-*-flash",
+            "use_streaming": True,
+            "max_retries": 0,
+        },
+    )
+    try:
+        response = await provider.complete(_request("stream please"))
+        assert response.content[0].text == "streamed ok"
+        assert len(gemini_wire.model_requests) == 1
+        assert len(gemini_wire.generate_requests) == 1
+        assert gemini_wire.generate_requests[0][0].endswith(
+            "/models/gemini-3.9-flash:streamGenerateContent"
+        )
+    finally:
+        await provider.close()
+
+
+@pytest.mark.asyncio
+async def test_vertex_complete_resolves_glob_pattern_and_preserves_prefix(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    wire = _MockGeminiWire(monkeypatch, vertex=True)
+    wire.model_responses.append(
+        {
+            "publisherModels": [
+                _model_record(
+                    "publishers/google/models/gemini-4-neon", omit_methods=True
+                ),
+            ]
+        }
+    )
+    provider = GeminiProvider(
+        api_key="fixture-key",
+        config={
+            "default_model": "gemini-*-neon",
+            "use_streaming": False,
+            "max_retries": 0,
+        },
+    )
+    try:
+        response = await provider.complete(_request("hello vertex"))
+        assert response.content[0].text == "ok"
+        assert len(wire.model_requests) == 1
+        assert len(wire.generate_requests) == 1
+        assert wire.generate_requests[0][0].endswith(
+            "/publishers/google/models/gemini-4-neon:generateContent"
+        )
+    finally:
+        await provider.close()
+        await wire.aclose()

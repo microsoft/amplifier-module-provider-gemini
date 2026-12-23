@@ -61,7 +61,6 @@ from ._model_listing import (
     DEFAULT_FILTERS,
     ModelFilters,
     chat_eligible_model_ids,
-    is_media_model,
     is_model_pattern,
     resolve_model_pattern,
     selector_schema,
@@ -1600,7 +1599,6 @@ class GeminiProvider:
         _sweep_unknown_config_keys(self.config)
 
         self.default_model = self.config.get("default_model", "gemini-3.8-flash")
-        self._configured_default_model = self.default_model
         self.max_tokens = _parse_config_number(
             "max_output_tokens",
             _read_renamed_config(self.config, "max_output_tokens", "max_tokens"),
@@ -2061,12 +2059,11 @@ class GeminiProvider:
         """Pure/synchronous glob resolution returning None when unmatched.
 
         Explicit concrete model IDs are returned untouched. Glob patterns consult:
-          1. session-pinned pattern cache (from prior async resolution)
+          1. session-pinned pattern cache (from prior live async resolution)
           2. live chat-eligible models discovered by list_models() / _model_catalog()
              (strict: when live discovery has run, unmatched patterns return None
              rather than fabricating static availability)
-          3. pre-seeded _model_metadata (when populated without discovery error)
-          4. static offline family backstop
+          3. static offline family backstop (only before live discovery)
         """
         if not is_model_pattern(model_id):
             return model_id
@@ -2074,14 +2071,7 @@ class GeminiProvider:
         if cached is not None:
             return cached
         if self._chat_models_discovered:
-            if not self._discovered_chat_models:
-                return None
             return resolve_model_pattern(model_id, self._discovered_chat_models)
-        if self._model_metadata and self._model_metadata_error is None:
-            metadata_chat_ids = chat_eligible_model_ids(self._model_metadata.values())
-            resolved = resolve_model_pattern(model_id, metadata_chat_ids)
-            if resolved is not None:
-                return resolved
         return resolve_model_pattern(model_id, _STATIC_PATTERN_FALLBACK_MODELS)
 
     def _resolve_model_sync(self, model_id: str) -> str:
@@ -2099,46 +2089,24 @@ class GeminiProvider:
         """
         if self._chat_models_discovered or self._pattern_discovery_attempted:
             return
-        if self._model_metadata is not None and self._model_metadata_error is None:
-            self._discovered_chat_models = chat_eligible_model_ids(
-                self._model_metadata.values()
-            )
-            self._chat_models_discovered = True
-            self._pattern_discovery_attempted = True
-            return
         try:
             async with asyncio.timeout(10.0):
-                if (
-                    type(self).list_models is GeminiProvider.list_models
-                    and "list_models" not in self.__dict__
-                ):
-                    async with self._model_metadata_lock:
-                        if self._chat_models_discovered:
-                            self._pattern_discovery_attempted = True
-                            return
-                        models = await self._list_models_from_api(
-                            retry_config=RetryConfig(
-                                max_retries=0,
-                                initial_delay=self._retry_config.initial_delay,
-                                max_delay=self._retry_config.max_delay,
-                                jitter=bool(self._retry_config.jitter),
-                            )
+                async with self._model_metadata_lock:
+                    if self._chat_models_discovered:
+                        self._pattern_discovery_attempted = True
+                        return
+                    models = await self._list_models_from_api(
+                        retry_config=RetryConfig(
+                            max_retries=0,
+                            initial_delay=self._retry_config.initial_delay,
+                            max_delay=self._retry_config.max_delay,
+                            jitter=bool(self._retry_config.jitter),
                         )
-                        self._model_metadata = {model["id"]: model for model in models}
-                        self._model_metadata_error = None
-                        self._discovered_chat_models = chat_eligible_model_ids(models)
-                        self._chat_models_discovered = True
-                else:
-                    listed = await self.list_models()
-                    if not self._chat_models_discovered:
-                        self._discovered_chat_models = tuple(
-                            item.id
-                            for item in listed
-                            if isinstance(getattr(item, "id", None), str)
-                            and item.id
-                            and not is_media_model(item.id)
-                        )
-                        self._chat_models_discovered = True
+                    )
+                    self._model_metadata = {model["id"]: model for model in models}
+                    self._model_metadata_error = None
+                    self._discovered_chat_models = chat_eligible_model_ids(models)
+                    self._chat_models_discovered = True
         except Exception as exc:  # noqa: BLE001 -- best-effort discovery only
             self._pattern_discovery_attempted = True
             logger.debug(
@@ -2153,12 +2121,13 @@ class GeminiProvider:
     async def _resolve_model_pattern_async(
         self, model_id: str, *, strict: bool = True
     ) -> str | None:
-        """Resolve a glob model pattern once per provider instance and pin it.
+        """Resolve a glob model pattern once per provider instance and pin live hits.
 
         Concrete IDs are returned verbatim. Glob patterns reuse any completed
-        live discovery (or perform one best-effort discovery pass), fall back to
-        static known models only when live discovery has not succeeded, and pin
-        the resolved concrete ID for the lifetime of this provider instance.
+        live discovery (or perform one best-effort discovery pass) and pin live
+        resolutions for the lifetime of this provider instance. When live
+        discovery has not succeeded, static known models are returned unpinned
+        so the first real chat/discovery still resolves against the live catalog.
 
         When ``strict=True`` (inference paths), raises a non-retryable
         ``InvalidRequestError`` if the pattern matches nothing, so raw wildcards
@@ -2177,12 +2146,19 @@ class GeminiProvider:
                 await self._warm_pattern_discovery()
             resolved = self._resolve_model_sync_or_none(model_id)
             if resolved is not None:
-                self._resolved_model_patterns[model_id] = resolved
-                logger.info(
-                    "[PROVIDER] Resolved Gemini model pattern %r -> %r (session-pinned)",
-                    model_id,
-                    resolved,
-                )
+                if self._chat_models_discovered:
+                    self._resolved_model_patterns[model_id] = resolved
+                    logger.info(
+                        "[PROVIDER] Resolved Gemini model pattern %r -> %r (session-pinned)",
+                        model_id,
+                        resolved,
+                    )
+                else:
+                    logger.info(
+                        "[PROVIDER] Resolved Gemini model pattern %r -> %r (static fallback, unpinned)",
+                        model_id,
+                        resolved,
+                    )
                 return resolved
         if strict:
             raise InvalidRequestError(
@@ -2199,12 +2175,16 @@ class GeminiProvider:
         return None
 
     async def _pin_default_model_pattern(self) -> str:
-        """Resolve and pin a glob ``default_model`` once (typically during mount())."""
+        """Resolve and pin a glob ``default_model`` from live discovery (typically during mount())."""
         configured = self.default_model
         if not is_model_pattern(configured):
             return configured
         resolved = await self._resolve_model_pattern_async(configured, strict=False)
-        if resolved is not None and not is_model_pattern(resolved):
+        if (
+            self._chat_models_discovered
+            and resolved is not None
+            and not is_model_pattern(resolved)
+        ):
             self.default_model = resolved
             return resolved
         return configured
@@ -2805,9 +2785,6 @@ class GeminiProvider:
         around.
         """
         from google import genai
-
-        if isinstance(model, str) and is_model_pattern(model):
-            model = self._resolve_model_sync(model)
 
         include_thoughts = True
         if request.metadata and "include_thoughts" in request.metadata:
@@ -3436,7 +3413,7 @@ class GeminiProvider:
             if resolved_model is None:
                 return await _unavailable(_BUDGET_UNAVAILABLE_UNSUPPORTED_MODEL)
             selected_model = resolved_model
-            options["model"] = resolved_model
+            options = {**options, "model": resolved_model}
         reason = self._native_counting_unavailable_reason(selected_model)
         if reason is not None:
             return await _unavailable(reason)
@@ -3609,14 +3586,6 @@ class GeminiProvider:
         if plan is None:
             raise InvalidRequestError(IMAGE_ERROR, provider=self.name)
         model = plan.model
-        if isinstance(model, str) and is_model_pattern(model):
-            raise InvalidRequestError(
-                f"Model pattern {model!r} matched no available or fallback models.",
-                provider="gemini",
-                model=model,
-                status_code=400,
-                retryable=False,
-            )
         all_messages = plan.contents
         native_images = image_request and has_images(all_messages)
         config = plan.config
