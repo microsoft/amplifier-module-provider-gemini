@@ -340,6 +340,7 @@ async def test_request_budget_posts_full_request_and_keeps_input_limit_raw(
     assert decision == {
         "estimated_input_tokens": 110,  # 100 raw + 10 tool-part framing reserve (2 parts * 5)
         "input_limit_tokens": 1_048_576,
+        "context_window_tokens": 1_048_576,
         "context_token_budget": 400,
         "max_output_tokens": 321,
         "measurement": {

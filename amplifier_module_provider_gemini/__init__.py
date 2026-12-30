@@ -3473,6 +3473,7 @@ class GeminiProvider:
         return {
             "estimated_input_tokens": estimated,
             "input_limit_tokens": input_limit,
+            "context_window_tokens": limits.context_window,
             "context_token_budget": target,
             "max_output_tokens": max_output_tokens,
             "measurement": {
