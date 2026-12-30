@@ -144,6 +144,7 @@ async def test_neon_reserves_final_output_cap(catalog, options, expected):
     result = await provider.request_budget(request(), context_estimate=400, **options)
     assert result["max_output_tokens"] == expected
     assert result["input_limit_tokens"] == 3210 - expected
+    assert result["context_window_tokens"] == 3210
     assert provider.get_info().defaults["context_window"] == 3210
 
 
@@ -167,6 +168,7 @@ async def test_ordinary_listing_supplies_count_metadata_and_refresh_revokes_it(c
     await provider.list_models(filters={})
     result = await provider.request_budget(request(), context_estimate=400)
     assert result["input_limit_tokens"] == 9876
+    assert result["context_window_tokens"] == 9876
     assert result["max_output_tokens"] == 456
     replies.append({"models": []})
     await provider.list_models(filters={})
